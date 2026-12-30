@@ -14,6 +14,9 @@ local transaction = require("modules/transaction")
     end
 
     local function register_file_id(file_id, secondary_file_id)
+        if manifest.IsReserved(file_id) or manifest.IsReserved(secondary_file_id) then
+            return nil, "reserved world index file name"
+        end
         file_id = manifest.NormalizeFileID(file_id)
         registered_file_ids[file_id] = true
         if secondary_file_id ~= nil then
@@ -44,14 +47,22 @@ local transaction = require("modules/transaction")
         return false
     end
 
+    local function get_index_shard(index)
+        local shard = index and index.GetShard and index:GetShard()
+        if shard and shard ~= "" then
+            return shard
+        end
+        local data = index and index.world_index_manifest
+        if not TheWorld and data and data.secondary ~= nil then
+            return data.secondary and "Caves" or "Master"
+        end
+        return TheShard and TheShard.IsSecondary and TheShard:IsSecondary() and "Caves" or "Master"
+    end
+
     local function get_known_file_ids(index, extra_file_id)
         local ids = {}
         local seen = {}
-        local shardid = index.GetShard ~= nil and index:GetShard() or nil
-        if shardid == nil or shardid == "" then
-            shardid = TheShard ~= nil and TheShard.IsSecondary ~= nil and
-                TheShard:IsSecondary() and "Caves" or "Master"
-        end
+        local shardid = get_index_shard(index)
 
         local function add_known_file_id(file_id)
             file_id = get_file_id_for_shard(file_id, shardid)
@@ -173,6 +184,23 @@ local transaction = require("modules/transaction")
             state.secondary_finalize_pending ~= nil)
     end
 
+    local function returned_state(index)
+        local session_id = index:GetSession()
+        if not session_id or session_id == "" then
+            return
+        end
+        local latest
+        for _, state in pairs(index.world_index_states or {}) do
+            local home = get_home_state(state)
+            if not state.active and type(state.finished_at) == "number" and home and home.session_id == session_id and
+                (not latest or state.finished_at > latest.finished_at or
+                    (state.finished_at == latest.finished_at and transaction.IsNewer(state, latest))) then
+                latest = state
+            end
+        end
+        return latest
+    end
+
     local function read_all_sidecars(index, cb)
         manifest.Read(index, function(_, valid)
             if valid == false then
@@ -223,7 +251,15 @@ local transaction = require("modules/transaction")
         local function read_next()
             if i > #ids then
                 index.world_index_states = loaded_states
-                cb(active_state or return_recovery_state or pending_player_state, read_success)
+                -- A missing primary index must not turn a retained world into
+                -- an empty slot. Active transitions have their own recovery.
+                if active_state == nil and next(loaded_states) ~= nil and
+                    (index:GetSession() == nil or index:GetSession() == "") then
+                    print("[Shard World Index] Missing shard session with retained world indexes.")
+                    cb(nil, false)
+                    return
+                end
+                cb(active_state or return_recovery_state or pending_player_state or returned_state(index), read_success)
                 return
             end
 
@@ -414,28 +450,29 @@ local transaction = require("modules/transaction")
 
     local function clear_all_sidecars(index, cb)
         cb = cb or noop
-        manifest.Read(index, function(_, valid)
+        read_all_sidecars(index, function(states, valid)
             if valid == false then
                 cb(false)
                 return
             end
-            local ids = get_known_file_ids(index, index.world_index_state ~= nil and index.world_index_state.file_id or nil)
-            local i = 1
+            local ids = {}
+            for file_id in pairs(states) do
+                ids[#ids + 1] = file_id
+            end
 
             local function clear_next(success)
                 if success == false then
                     cb(false)
                     return
                 end
-                if i > #ids then
+                local file_id = table.remove(ids)
+                if file_id == nil then
                     index.world_index_states = {}
                     index.world_index_state = nil
                     cb(true)
                     return
                 end
 
-                local file_id = ids[i]
-                i = i + 1
                 write_sidecar(index, nil, clear_next, file_id)
             end
 
@@ -445,8 +482,8 @@ local transaction = require("modules/transaction")
 
     local function read_named_sidecar_in_slot(slot, file_id, cb)
         cb = cb or noop
-        if slot == nil or TheSim == nil then
-            cb(nil, false)
+        if slot == nil or TheSim == nil or manifest.IsReserved(file_id) then
+            cb(nil, false, false)
             return
         end
 
@@ -576,10 +613,12 @@ local transaction = require("modules/transaction")
         ReadNamedSidecar = read_named_sidecar,
         ReadAllSidecars = read_all_sidecars,
         HasPendingRecovery = has_pending_recovery,
+        ReturnedState = returned_state,
         ReadSidecar = read_sidecar,
         WriteSidecar = write_sidecar,
         SetState = set_state,
         GetState = get_state,
+        GetIndexShard = get_index_shard,
         GetDeleteState = get_delete_state,
         ClearSidecar = clear_sidecar,
         ClearAllSidecars = clear_all_sidecars,

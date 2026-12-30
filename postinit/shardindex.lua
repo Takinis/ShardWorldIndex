@@ -3,6 +3,8 @@
 GLOBAL.setfenv(1, GLOBAL)
 
 local snapshot = require("modules/snapshot")
+local Slot = require("modules/slot")
+local players = require("modules/players")
 
 local _ctor = ShardIndex._ctor
 function ShardIndex._ctor(self, ...)
@@ -12,12 +14,16 @@ end
 
 local _SaveCurrent = ShardIndex.SaveCurrent
 function ShardIndex:SaveCurrent(callback, isshutdown)
-    if self.world_index_load_failed then
+    if self.world_index_load_failed or (self.world_index_players and self.world_index_players.captured) then
         (callback or noop)(false)
         return
     end
     snapshot.BeforeSave(self, function(success)
         if success then
+            if not players.CaptureTransitionPlayers(self) then
+                (callback or noop)(false)
+                return
+            end
             _SaveCurrent(self, function(...)
                 local args = { ... }
                 if args[1] == false then
@@ -48,6 +54,12 @@ end
 local function restore_snapshot(index, savedata, callback)
     snapshot.Restore(index, savedata, function(success)
         assert(success, "[Shard World Index] Cannot load a snapshot before the current world transition or with an invalid checkpoint.")
+        if TheNet:GetIsServer() and savedata and savedata.meta then
+            local state = index.worldindex:GetState()
+            if state and state.pending_player_session_id == savedata.meta.session_identifier then
+                players.AddSnapshotPlayers(savedata, state.pending_player_sessions)
+            end
+        end
         callback(savedata)
     end)
 end
@@ -68,15 +80,6 @@ function ShardIndex:GetSaveDataFile(file, callback)
     end)
 end
 
-local _WorldRollbackFromSim = WorldRollbackFromSim
-function WorldRollbackFromSim(count)
-    if ShardGameIndex ~= nil and not snapshot.CanRollback(ShardGameIndex, count) then
-        print("[Shard World Index] Rollback refused: the requested snapshot precedes the current world transition or a transition is incomplete.")
-        return false
-    end
-    return _WorldRollbackFromSim(count)
-end
-
 local _Load = ShardIndex.Load
 local function LoadWorldIndexState(self, callback)
     self.worldindex:LoadSidecar(function(success)
@@ -88,6 +91,10 @@ local function LoadWorldIndexState(self, callback)
 end
 
 function ShardIndex:Load(callback)
+    -- A listen host delegates to LoadShardInSlot. Clients never own a save.
+    if self ~= ShardGameIndex or not TheNet:IsDedicated() then
+        return _Load(self, callback)
+    end
     _Load(self, function(...)
         local args = { ... }
         LoadWorldIndexState(self, function(success)
@@ -104,8 +111,18 @@ end
 
 local _LoadShardInSlot = ShardIndex.LoadShardInSlot
 function ShardIndex:LoadShardInSlot(slot, shard, callback)
+    if self ~= ShardGameIndex or TheNet:GetIsClient() or
+        (Settings and Settings.save_slot ~= nil and Settings.save_slot ~= slot) then
+        return _LoadShardInSlot(self, slot, shard, callback)
+    end
     _LoadShardInSlot(self, slot, shard, function(...)
         local args = { ... }
+        if self:GetSlot() ~= slot or self:GetShard() ~= shard then
+            -- Vanilla clears both fields if the shard index is missing.
+            -- Never fall back to the process-wide legacy path for this slot.
+            self.slot, self.shard = slot, shard
+            self.ismaster = shard == "Master"
+        end
         LoadWorldIndexState(self, function(success)
             if callback ~= nil then
                 if success == false then
@@ -121,9 +138,7 @@ end
 local _NewShardInSlot = ShardIndex.NewShardInSlot
 function ShardIndex:NewShardInSlot(slot, shard)
     _NewShardInSlot(self, slot, shard)
-    if not self.preserve_world_index_sidecar then
-        self.clear_world_index_sidecars_before_save = true
-    end
+    self.check_new_world_index_slot = not self.preserve_world_index_sidecar
 end
 
 local _Save = ShardIndex.Save
@@ -132,17 +147,21 @@ function ShardIndex:Save(callback)
         (callback or noop)(false)
         return
     end
-    if not self.clear_world_index_sidecars_before_save then
+    if not self.check_new_world_index_slot then
         return _Save(self, callback)
     end
 
-    self.clear_world_index_sidecars_before_save = nil
-    self.worldindex:ClearAllSidecars(function(success)
-        if success then
-            _Save(self, callback)
-        elseif callback ~= nil then
-            callback(false)
+    local slot, shard = self:GetSlot(), self:GetShard()
+    Slot.HasRetainedState(slot, shard, function(reserved)
+        if reserved or slot ~= self:GetSlot() or shard ~= self:GetShard() then
+            print("[Shard World Index] Refusing to initialize an occupied or changed save slot.")
+            if callback then
+                callback(false)
+            end
+            return
         end
+        self.check_new_world_index_slot = nil
+        _Save(self, callback)
     end)
 end
 
@@ -160,6 +179,10 @@ end
 
 local _Delete = ShardIndex.Delete
 function ShardIndex:Delete(cb, save_options)
+    if self.world_index_load_failed then
+        (cb or noop)(false)
+        return
+    end
     if self.worldindex:PreservePendingGenerationOnDelete(save_options, cb) then
         return
     end

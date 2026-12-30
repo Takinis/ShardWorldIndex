@@ -1,8 +1,10 @@
 local AddModRPCHandler = AddModRPCHandler
 local AddClientModRPCHandler = AddClientModRPCHandler
 local AddShardModRPCHandler = AddShardModRPCHandler
+local AddSimPostInit = AddSimPostInit
 GLOBAL.setfenv(1, GLOBAL)
 
+local shards = require("modules/shards")
 local secondary_operation = nil
 local forwarded_requests = {}
 
@@ -38,6 +40,37 @@ local function get_world_index()
     return ShardGameIndex ~= nil and ShardGameIndex.worldindex or nil
 end
 
+-- The advertised world settings can still describe the previous session.
+AddShardModRPCHandler(RPC_NAMESPACE, "CheckIslandDimension", function(shardid, session)
+    if not is_secondary_request_from_master(shardid) or type(session) ~= "string" or not TheWorld or
+        not rawget(_G, "GetWorldType") then
+        return
+    end
+    TheWorld:DoStaticTaskInTime(0, function()
+        shards.SendRPCToMasterShard(RPC_NAMESPACE, "IslandDimensionReady", {
+            session = session, dimension = GetWorldType(),
+        })
+    end)
+end)
+
+AddShardModRPCHandler(RPC_NAMESPACE, "IslandDimensionReady", function(shardid, payload)
+    shardid = tostring(shardid)
+    if not is_master_request_from_secondary(shardid) or not TheWorld or
+        not Shard_IsWorldAvailable(shardid) or not rawget(_G, "Shard_UpdateDimensionalState") then
+        return
+    end
+    local response = decode_shard_payload(payload)
+    local dimension = response.dimension
+    if response.session == TheWorld.meta.session_identifier and
+        ((TheWorld:HasTag("island") and dimension == CONSTANT_DIMENSIONS.VOLCANOWORLD) or
+        (TheWorld:HasTag("forest") and dimension == CONSTANT_DIMENSIONS.CAVE)) then
+        local linked = Shard_GetConnectedDimensions()[dimension]
+        if linked == shardid or not linked or not Shard_IsWorldAvailable(linked) then
+            Shard_UpdateDimensionalState(dimension, shardid)
+        end
+    end
+end)
+
 local function get_runtime_session_id()
     local session_id = TheWorld ~= nil and TheWorld.meta ~= nil and
         TheWorld.meta.session_identifier or nil
@@ -50,20 +83,8 @@ local function get_restart_params(operation)
     return { world_index_transition = transition }
 end
 
-local function restart_secondary_transition(worldindex, operation, retry_id)
-    local params = get_restart_params(operation)
-    if retry_id ~= nil then
-        if type(retry_id) ~= "string" or retry_id == "" then
-            print("[Shard World Index] Cannot retry a secondary transition without a request id.")
-            return false
-        end
-        if Settings ~= nil and Settings.secondary_transition_retry_id == retry_id then
-            print("[Shard World Index] Secondary transition retry failed for "..retry_id.."; keeping the transaction for a later restart.")
-            return false
-        end
-        params.secondary_transition_retry_id = retry_id
-    end
-    return worldindex:RestartCurrentSlotAfterShardRPC(params) ~= false
+local function restart_secondary_transition(worldindex, operation)
+    worldindex:RestartCurrentSlotAfterShardRPC(get_restart_params(operation))
 end
 
 local function begin_secondary_operation(request_id, phase)
@@ -119,9 +140,36 @@ local function reply(worldindex, shardid, opts, operation, phase, success, file_
     end
 end
 
-AddShardModRPCHandler(RPC_NAMESPACE, "ForcePlayersToMaster", function(shardid)
+local function report_migration_roster(shardid, request_id, include_offline)
+    if not is_secondary_request_from_master(shardid) or type(request_id) ~= "string" then
+        return
+    end
+    local users = {}
+    for _, player in ipairs(AllPlayers) do
+        if player.userid and player.userid ~= "" then
+            users[#users + 1] = player.userid
+        end
+    end
+    local sessions = include_offline and TheWorld.components.swi_playersessions
+    local offline = sessions and sessions:GetOffline()
+    TheWorld:DoStaticTaskInTime(0, function()
+        ShardWorldIndex:SendShardRPC(RPC_NAMESPACE, "MigratingPlayers", shardid,
+            { request_id = request_id, users = users, offline = offline })
+    end)
+end
+
+AddShardModRPCHandler(RPC_NAMESPACE, "RequestMigrationRoster", report_migration_roster)
+
+AddShardModRPCHandler(RPC_NAMESPACE, "ForcePlayersToMaster", function(shardid, request_id, include_offline)
     if is_secondary_request_from_master(shardid) then
+        report_migration_roster(shardid, request_id, include_offline)
         ShardWorldIndex:ForceLocalPlayersToMaster()
+    end
+end)
+
+AddShardModRPCHandler(RPC_NAMESPACE, "MigratingPlayers", function(shardid, data)
+    if is_master_request_from_secondary(shardid) then
+        shards.HandleMigratingPlayers(ShardGameIndex, shardid, decode_shard_payload(data))
     end
 end)
 
@@ -196,7 +244,7 @@ AddShardModRPCHandler(RPC_NAMESPACE, "ForwardWorldIndexTransition", function(sha
         end
     end
     if TheWorld ~= nil then
-        TheWorld:DoTaskInTime(0, execute_forwarded)
+        TheWorld:DoStaticTaskInTime(0, execute_forwarded)
     else
         execute_forwarded()
     end
@@ -250,6 +298,20 @@ AddShardModRPCHandler(RPC_NAMESPACE, "SecondaryWorldIndexReply", function(shardi
     if worldindex ~= nil then
         worldindex:HandleSecondaryWorldIndexReply(shardid, decode_shard_payload(data))
     end
+end)
+
+AddSimPostInit(function()
+    shards.CheckPreparedDecision(ShardGameIndex)
+end)
+
+AddShardModRPCHandler(RPC_NAMESPACE, "CheckSecondaryWorldIndexDecision", function(shardid, data)
+    if not is_master_request_from_secondary(shardid) or TheWorld == nil then
+        return
+    end
+    local query = decode_shard_payload(data)
+    TheWorld:DoStaticTaskInTime(0, function()
+        shards.ResolvePreparedDecision(ShardGameIndex, shardid, query)
+    end)
 end)
 
 AddShardModRPCHandler(RPC_NAMESPACE, "CommitSecondaryWorldIndex", function(shardid, data)
@@ -309,8 +371,8 @@ AddShardModRPCHandler(RPC_NAMESPACE, "AbortSecondaryWorldIndex", function(shardi
 
         worldindex:AbortPreparedSecondaryTransition(opts.request_id, opts.file_id, function(success)
             if not success then
-                local restarting = restart_secondary_transition(worldindex, opts.operation, opts.request_id)
-                finish_secondary_operation(secondary, not restarting)
+                finish_secondary_operation(secondary, true)
+                shards.CheckPreparedDecision(ShardGameIndex)
                 return
             end
 
@@ -348,11 +410,8 @@ AddShardModRPCHandler(RPC_NAMESPACE, "FinalizeSecondaryWorldIndex", function(sha
         if success and committed then
             restart_secondary_transition(worldindex, opts.operation)
             finish_secondary_operation(secondary, false)
-        elseif not success then
-            local restarting = restart_secondary_transition(worldindex, opts.operation, opts.request_id)
-            finish_secondary_operation(secondary, not restarting)
         else
-            finish_secondary_operation(secondary, false)
+            finish_secondary_operation(secondary, not success)
         end
     end)
 end)

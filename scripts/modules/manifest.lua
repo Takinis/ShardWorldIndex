@@ -19,6 +19,11 @@ local function normalize_file_id(file_id)
     return file_id ~= "" and file_id or "world"
 end
 
+local function is_reserved(file_id)
+    local id = normalize_file_id(file_id)
+    return id == "manifest" or id == "time"
+end
+
 local function get_slot_and_shard(index)
     if index ~= nil and index.GetSlot ~= nil and index.GetShard ~= nil then
         return index:GetSlot(), index:GetShard()
@@ -67,6 +72,9 @@ local function read_manifest(slot, shard, cb)
             local success, data = RunInSandboxSafe(str)
             if success and type(data) == "table" and
                 (data.version == nil or type(data.version) == "number" and data.version <= manifest_version) and
+                (data.shard_ids == nil or type(data.shard_ids) == "table") and
+                (data.secondary == nil or type(data.secondary) == "boolean") and
+                (data.transition_undo == nil or type(data.transition_undo) == "table") and
                 (data.sidecars == nil or type(data.sidecars) == "table") and
                 (data.cleanup_queue == nil or type(data.cleanup_queue) == "table") then
                 cb(normalize_manifest(data), true)
@@ -113,12 +121,12 @@ local function mutate_at(slot, shard, fn, cb)
                 return
             end
             if item.fn(data) == false then
-                item.cb(true)
+                item.cb(true, data)
                 next_mutation()
                 return
             end
             write_manifest(slot, shard, data, function(success)
-                item.cb(success == true)
+                item.cb(success == true, data)
                 next_mutation()
             end)
         end)
@@ -128,13 +136,14 @@ end
 
 local function mutate(index, fn, cb)
     local slot, shard = get_slot_and_shard(index)
-    mutate_at(slot, shard, function(data)
-        local result = fn(data)
-        if index ~= nil then
+    mutate_at(slot, shard, fn, function(saved, data)
+        if saved and index ~= nil then
             index.world_index_manifest = data
         end
-        return result
-    end, cb)
+        if cb then
+            cb(saved)
+        end
+    end)
 end
 
 local function read(index, cb)
@@ -153,7 +162,20 @@ end
 
 local function register(index, file_id, cb)
     file_id = normalize_file_id(file_id)
+    if is_reserved(file_id) then
+        if cb then cb(false) end
+        return
+    end
     mutate(index, function(data)
+        -- A dedicated process loads its local files before joining the network.
+        local secondary = data.secondary
+        if index == ShardGameIndex and TheWorld and TheWorld.ismastersim and index:GetShard() == nil then
+            secondary = TheWorld.ismastershard == false
+        end
+        if data.sidecars[file_id] and data.secondary == secondary then
+            return false
+        end
+        data.secondary = secondary
         data.sidecars[file_id] = true
     end, cb)
 end
@@ -189,6 +211,7 @@ end
 return
 {
     NormalizeFileID = normalize_file_id,
+    IsReserved = is_reserved,
     Read = read,
     ReadBySlot = read_by_slot,
     Mutate = mutate,

@@ -70,31 +70,6 @@ local resolve_save_record_position
         return #stripped > 0 and stripped or nil
     end
 
-    local function collect_player_sessions()
-        if AllPlayers == nil or not TheNet:GetIsServer() then
-            return nil
-        end
-
-        save_players()
-
-        local sessions = {}
-        for _, player in ipairs(AllPlayers) do
-            if player.userid ~= nil and #player.userid > 0 and player.prefab ~= nil then
-                sessions[#sessions + 1] =
-                {
-                    userid = player.userid,
-                    prefab = player.prefab,
-                    data = DataDumper(player:GetSaveRecord(), nil, BRANCH ~= "dev"),
-                    metadata = get_player_session_metadata(player),
-                    mode = "full",
-                    origin_session_id = get_current_session_id(),
-                }
-            end
-        end
-
-        return #sessions > 0 and sessions or nil
-    end
-
     local function sessions_to_userid_map(sessions)
         local map = {}
         for _, session in ipairs(sessions or {}) do
@@ -136,16 +111,192 @@ local resolve_save_record_position
         return #merged > 0 and merged or nil
     end
 
-    local function get_player_save_session(player)
+    local function get_player_save_session(player, record)
         return
         {
             userid = player.userid,
             prefab = player.prefab,
-            data = DataDumper(player:GetSaveRecord(), nil, BRANCH ~= "dev"),
+            data = DataDumper(record or player:GetSaveRecord(), nil, BRANCH ~= "dev"),
             metadata = get_player_session_metadata(player),
             mode = "full",
             origin_session_id = get_current_session_id(),
         }
+    end
+
+    local function read_player_sessions()
+        local sessions = {}
+        for _, player in ipairs(AllPlayers) do
+            if player.userid ~= nil and #player.userid > 0 and player.prefab ~= nil then
+                sessions[#sessions + 1] = get_player_save_session(player)
+            end
+        end
+        return #sessions > 0 and sessions or nil
+    end
+
+    local function collect_player_sessions()
+        if AllPlayers == nil or not TheNet:GetIsServer() then
+            return nil
+        end
+        local transition = ShardGameIndex and ShardGameIndex.world_index_players
+        if transition and transition.captured then
+            return deepcopy_safe(transition.sessions)
+        end
+        save_players()
+        return read_player_sessions()
+    end
+
+    local function client_ids()
+        local users = {}
+        local clients = TheNet.GetClientTable and TheNet:GetClientTable() or {}
+        for _, client in ipairs(clients) do
+            -- The dedicated server occupies one row in the client table.
+            if client.userid and client.userid ~= "" and
+                (client.performance == nil or TheNet:GetServerIsClientHosted()) then
+                users[client.userid] = true
+            end
+        end
+        return users
+    end
+
+    local function begin_transition(index)
+        local expected = client_ids()
+        for _, player in ipairs(AllPlayers) do
+            if player.userid and player.userid ~= "" then
+                expected[player.userid] = true
+            end
+        end
+        local minimum = #AllPlayers + shards.GetSecondaryShardPlayerCount()
+        local roster = { expected = expected, minimum = minimum }
+        index.world_index_players = roster
+        return roster
+    end
+
+    local function validate_transition_players(index)
+        local roster = index.world_index_players
+        if not roster then
+            return true
+        end
+        if roster.waiting or index.world_index_player_write or #AllPlayers < roster.minimum or
+            shards.GetSecondaryShardPlayerCount() > 0 then
+            return false
+        end
+        local present = {}
+        for _, player in ipairs(AllPlayers) do
+            local id = player.userid
+            if not roster.expected[id] or present[id] or player.is_snapshot_user_session or
+                not player.prefab or not player.GetSaveRecord or (player.IsValid and not player:IsValid()) or
+                (roster.locked and not roster.locked[player]) then
+                return false
+            end
+            present[id] = true
+        end
+        for userid in pairs(roster.expected) do
+            if not present[userid] then
+                return false
+            end
+        end
+        for userid in pairs(client_ids()) do
+            if not present[userid] then
+                return false
+            end
+        end
+        return true
+    end
+
+    local function lock_transition_players(index)
+        local roster = index.world_index_players
+        roster.locked = {}
+        for _, player in ipairs(AllPlayers) do
+            local components = player.components or {}
+            local controller = components.playercontroller
+            local inventory = components.inventory
+            local lock = {}
+            roster.locked[player] = lock
+            local enabled = controller and controller.classified and controller.classified.iscontrollerenabled
+            if controller and ((enabled and enabled:value()) or controller:IsEnabled()) then
+                lock.controller = controller
+                controller:Enable(false)
+                roster.controls_changed = true
+            end
+            if player.ClearBufferedAction then
+                player:ClearBufferedAction()
+            end
+            if inventory and inventory.isopen then
+                lock.inventory = inventory
+                lock.visible = inventory.isvisible
+                inventory:Close()
+                roster.controls_changed = true
+            end
+        end
+    end
+
+    -- Called after the asynchronous pre-save checks, on the same tick as SaveGame.
+    local function capture_transition_players(index)
+        local roster = index.world_index_players
+        if not roster or not roster.locked then
+            return true
+        end
+        if roster.captured or not validate_transition_players(index) then
+            return false
+        end
+        roster.sessions = read_player_sessions()
+        if roster.include_offline then
+            local sessions = TheWorld.components and TheWorld.components.swi_playersessions
+            local offline = sessions and sessions:GetOffline()
+            -- The live player wins. Two offline owners have no common revision
+            -- clock, so a reply arriving first cannot establish ownership.
+            local online = sessions_to_userid_map(roster.sessions)
+            local owners = sessions_to_userid_map(offline)
+            for _, session in ipairs(roster.secondary_offline or {}) do
+                if not online[session.userid] and owners[session.userid] then
+                    print("[Shard World Index] Conflicting offline player records. Switch cancelled.")
+                    return false
+                end
+                owners[session.userid] = true
+            end
+            roster.sessions = merge_session_lists(roster.sessions, offline)
+            roster.sessions = merge_session_lists(roster.sessions, roster.secondary_offline)
+        end
+        roster.captured = true
+        return true
+    end
+
+    local function restore_controls(roster)
+        for player, lock in pairs(roster.locked) do
+            if (not player.IsValid or player:IsValid()) and player.components then
+                if lock.inventory and player.components.inventory == lock.inventory and
+                    not (player.HasTag and player:HasTag("playerghost")) then
+                    lock.inventory:Open()
+                    if lock.visible == false then
+                        lock.inventory:Hide()
+                    end
+                end
+                if lock.controller and player.components.playercontroller == lock.controller then
+                    lock.controller:Enable(true)
+                end
+            end
+        end
+    end
+
+    local function finish_transition(index, success)
+        local roster = index.world_index_players
+        index.world_index_players = nil
+        if not roster or not roster.controls_changed then
+            return
+        end
+        if not success then
+            restore_controls(roster)
+            return
+        end
+        -- Completion callbacks schedule the restart. Only custom transitions
+        -- that stay in the same instance need their controls back on success.
+        TheWorld:DoStaticTaskInTime(0, function()
+            local state = state_store.GetState(index)
+            if not shards.IsRestartPending() and not index.world_index_players and
+                not (state and state.deferred_return) then
+                restore_controls(roster)
+            end
+        end)
     end
 
     local function normalize_position(pos)
@@ -175,7 +326,8 @@ local resolve_save_record_position
     local function get_player_positions(sessions)
         local positions = {}
         for _, session in ipairs(sessions or {}) do
-            if session.userid ~= nil and session.userid ~= "" and type(session.data) == "string" then
+            -- A cave or volcano position cannot be used as a surface return point.
+            if not session.from_secondary and session.userid ~= nil and session.userid ~= "" and type(session.data) == "string" then
                 local success, data = RunInSandboxSafe(session.data)
                 local position = success and normalize_position(data) or nil
                 if position ~= nil then
@@ -244,6 +396,14 @@ local resolve_save_record_position
         end
     end
 
+    -- GetWorldSessionFile changes the runtime snapshot counter to the queried
+    -- session's last save. Inspecting a destination must not renumber the source.
+    local function latest_world_file(session_id)
+        local snapshots = TheNet:ListSnapshots(session_id, TheNet:IsOnlineMode(), 1)
+        local latest = snapshots and snapshots[1]
+        return latest and latest.world_file
+    end
+
     local function read_world_session_raw(index, session_id, cb)
         cb = cb or function() end
         if session_id == nil or session_id == "" then
@@ -263,7 +423,7 @@ local resolve_save_record_position
                 return
             end
         else
-            local file = TheNet:GetWorldSessionFile(session_id)
+            local file = latest_world_file(session_id)
             if file ~= nil then
                 TheSim:GetPersistentString(file, function(load_success, str)
                     cb(load_success and type(str) == "string" and #str > 0 and str or nil)
@@ -388,6 +548,25 @@ local resolve_save_record_position
         end)
     end
 
+    local function add_snapshot_players(savedata, sessions)
+        if type(sessions) ~= "table" or #sessions == 0 then
+            return
+        end
+        savedata.snapshot = type(savedata.snapshot) == "table" and savedata.snapshot or {}
+        local players = type(savedata.snapshot.players) == "table" and savedata.snapshot.players or {}
+        savedata.snapshot.players = players
+        local seen = {}
+        for _, userid in ipairs(players) do
+            seen[userid] = true
+        end
+        for _, session in ipairs(sessions) do
+            if session.userid and session.userid ~= "" and not seen[session.userid] then
+                players[#players + 1] = session.userid
+                seen[session.userid] = true
+            end
+        end
+    end
+
     local function get_pending_player_session(session_id, userid)
         local index = ShardGameIndex
         local state = index ~= nil and index.worldindex ~= nil and state_store.GetState(index) or nil
@@ -409,33 +588,36 @@ local resolve_save_record_position
         return nil, state, index
     end
 
-    local pending_state_save_index
-    local pending_state_save_state
-    local pending_state_save_running = false
-    local pending_state_save_dirty = false
-
     local function request_pending_player_state_save(index, state)
-        pending_state_save_index = index
-        pending_state_save_state = state
-        pending_state_save_dirty = true
-        if pending_state_save_running then
-            return
-        end
-
+        -- Writes for a sidecar are already serialized by storage. Only retry
+        -- the newest removal, and never overwrite a later world transition.
+        local request = {}
+        index.world_index_player_write = request
+        local transaction = state.transaction
+        local retried = false
         local function save_latest()
-            local pending_index = pending_state_save_index
-            local save_state = pending_state_save_state
-            pending_state_save_dirty = false
-            pending_state_save_running = true
-            state_store.WriteSidecar(pending_index, save_state, function(saved)
-                pending_state_save_running = false
-                if not saved then
-                    print("[Shard World Index] Failed to save pending player session state.")
+            if index.world_index_player_write ~= request then
+                return
+            end
+            if ShardGameIndex ~= index or state_store.GetState(index, state.file_id) ~= state or
+                state.transaction ~= transaction then
+                index.world_index_player_write = nil
+                return
+            end
+            state_store.WriteSidecar(index, state, function(saved)
+                if index.world_index_player_write ~= request then
+                    return
                 end
-                if pending_state_save_dirty then
+                if saved then
+                    index.world_index_player_write = nil
+                elseif not retried then
+                    retried = true
                     save_latest()
+                elseif TheWorld then
+                    print("[Shard World Index] Retrying player migration save.")
+                    TheWorld:DoStaticTaskInTime(2, save_latest)
                 end
-            end, save_state.file_id)
+            end, state.file_id)
         end
         save_latest()
     end
@@ -454,7 +636,41 @@ local resolve_save_record_position
         request_pending_player_state_save(index, state)
     end
 
-    local function spawn_pending_snapshot_player(data, userid)
+    local function arrival_id(state)
+        return state.transaction and state.transaction.id or
+            table.concat({ "legacy", state.file_id, state.pending_player_session_id }, ":")
+    end
+
+    -- Vanilla calls OnDespawn before serializing the temporary snapshot player.
+    -- Its post-despawn inventory is authoritative, including any items dropped.
+    -- Persist the visit ID with the user record so an interrupted sidecar write
+    -- cannot cause the pre-despawn inventory to be replayed on the next login.
+    local function tag_arrival(player, id)
+        local get_record = player.GetSaveRecord
+        function player:GetSaveRecord(...)
+            local record, refs = get_record(self, ...)
+            record.world_index_arrival = id
+            return record, refs
+        end
+    end
+
+    local function ensure_platform_position(record)
+        if not record.puid then
+            return
+        end
+        local manager = TheWorld.components.walkableplatformmanager
+        if manager and manager:GetPlatformWithUID(record.puid) then
+            return
+        end
+        -- The boat can disappear while its passenger is offline. The native
+        -- position resolver falls back to the last absolute coordinates.
+        record.puid, record.rx, record.ry, record.rz = nil, nil, nil, nil
+        if not TheWorld.Map:IsPassableAtPoint(record.x, 0, record.z) then
+            record.x, record.y, record.z = TheWorld.components.playerspawner:GetAnySpawnPoint()
+        end
+    end
+
+    local function spawn_pending_snapshot_player(data, userid, id)
         if resolve_save_record_position == nil then
             print("[Shard World Index] Cannot resolve saved player position.")
             return nil
@@ -467,7 +683,9 @@ local resolve_save_record_position
 
         player.userid = userid
         player.is_snapshot_user_session = true
+        tag_arrival(player, id)
         player:SetPersistData(data.data or {})
+        ensure_platform_position(data)
         local x, y, z, platform = resolve_save_record_position(data)
         player.Physics:Teleport(x, y, z)
         if platform ~= nil then
@@ -481,6 +699,11 @@ local resolve_save_record_position
     {
         SavePlayers = save_players,
         CollectPlayerSessions = collect_player_sessions,
+        BeginTransition = begin_transition,
+        ValidateTransitionPlayers = validate_transition_players,
+        LockTransitionPlayers = lock_transition_players,
+        CaptureTransitionPlayers = capture_transition_players,
+        FinishTransition = finish_transition,
         GetCharacterOnlySessions = get_character_only_sessions,
         SessionsToUseridMap = sessions_to_userid_map,
         SessionListToMap = session_list_to_map,
@@ -492,6 +715,7 @@ local resolve_save_record_position
         InjectPlayerSessionsIntoExistingWorld = inject_player_sessions_into_existing_world,
         WorldSessionExists = world_session_exists,
         ReadWorldSessionRaw = read_world_session_raw,
+        AddSnapshotPlayers = add_snapshot_players,
     }
 
     local original_restore_snapshot = RestoreSnapshotUserSession
@@ -504,22 +728,30 @@ local resolve_save_record_position
                 return original_restore_snapshot(session_id, userid)
             end
 
-            local source_file = pending_session ~= nil and
-                type(pending_session.origin_session_id) == "string" and
-                pending_session.origin_session_id ~= "" and
-                TheNet:GetUserSessionFile(pending_session.origin_session_id, userid) or nil
+            local id = arrival_id(state)
+            local target_file = TheNet:GetUserSessionFile(session_id, userid)
+            local source_file = target_file
+            if not source_file and type(pending_session.origin_session_id) == "string" and
+                pending_session.origin_session_id ~= "" then
+                source_file = TheNet:GetUserSessionFile(pending_session.origin_session_id, userid)
+            end
             if source_file == nil then
                 local home = state_store.GetHomeState(state)
                 source_file = home ~= nil and type(home.session_id) == "string" and
                     home.session_id ~= "" and TheNet:GetUserSessionFile(home.session_id, userid) or nil
             end
-            source_file = source_file or TheNet:GetUserSessionFile(session_id, userid)
-            source_file = source_file or TheNet:GetWorldSessionFile(session_id)
+            source_file = source_file or latest_world_file(session_id)
             if source_file == nil then
-                return spawn_pending_snapshot_player(data, userid)
+                return spawn_pending_snapshot_player(data, userid, id)
             end
-            TheNet:DeserializeUserSession(source_file, function()
-                return spawn_pending_snapshot_player(data, userid)
+            TheNet:DeserializeUserSession(source_file, function(success, str)
+                if target_file and success and type(str) == "string" then
+                    local parsed, saved = RunInSandboxSafe(str)
+                    if parsed and type(saved) == "table" and saved.world_index_arrival == id then
+                        data = saved
+                    end
+                end
+                return spawn_pending_snapshot_player(data, userid, id)
             end)
         end
 
@@ -530,8 +762,16 @@ local resolve_save_record_position
                 TheWorld ~= nil and TheWorld.meta ~= nil and TheWorld.meta.session_identifier or nil,
                 userid
             )
-            local result = original_resume_existing(pending or data, guid)
-            if pending ~= nil and player ~= nil then
+            if not pending or not player then
+                return original_resume_existing(data, guid)
+            end
+            local id = arrival_id(state)
+            local arrived = type(data) == "table" and data.world_index_arrival == id
+            local record = arrived and data or pending
+            ensure_platform_position(record)
+            local result = original_resume_existing(record, guid)
+            if result then
+                tag_arrival(player, id)
                 consume_pending_player_session(index, state, userid)
             end
             return result

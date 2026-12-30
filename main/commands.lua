@@ -102,3 +102,43 @@ end
 function c_porkland()
     return c_switchworld("porkland")
 end
+
+-- A missing peer can be temporarily disconnected. Only the operator can
+-- distinguish that from permanently removing its ID from the cluster.
+function c_swi_retire_shard(shardid)
+    local index = ShardGameIndex
+    local shards = require("modules/shards")
+    local id = tostring(shardid)
+    local function can_retire()
+        return TheWorld and TheWorld.ismastershard and TheNet:IsDedicated() and
+            index and index == ShardGameIndex and not index.world_index_load_failed and
+            not index.world_index_transition_running and not index.world_index_rollback_pending and
+            not index.world_index_undo and not shards.IsRestartPending() and
+            not shards.IsSecondaryWorldIndexRequestPending() and not index.worldindex:IsActive() and
+            id ~= tostring(TheShard:GetShardId()) and not ShardList[id] and
+            index.world_index_manifest and index.world_index_manifest.shard_ids and
+            index.world_index_manifest.shard_ids[id] ~= nil
+    end
+    if not can_retire() then
+        print("[Shard World Index] Cannot retire shard "..id..". Check its ID, connection and current world.")
+        return false
+    end
+    local changed = false
+    require("modules/manifest").Mutate(index, function(data)
+        if not can_retire() or data.transition_undo or not data.shard_ids or not data.shard_ids[id] then
+            return false
+        end
+        data.shard_ids[id] = nil
+        changed = true
+    end, function(saved)
+        if saved and changed and not ShardList[id] then
+            if index.world_index_shards then
+                index.world_index_shards[id] = nil
+            end
+            print("[Shard World Index] Retired shard "..id.." from the required shard list.")
+        else
+            print("[Shard World Index] Failed to retire shard "..id..".")
+        end
+    end)
+    return true
+end

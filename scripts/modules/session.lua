@@ -52,6 +52,12 @@ local function can_delete(index, session_id, home_session_id, stored_states)
         return false
     end
     if index ~= nil then
+        -- Older manifests may still reference sessions outside the cleanup queue.
+        for field, value in pairs(index.world_index_manifest or {}) do
+            if field ~= "cleanup_queue" and contains_session(value, session_id) then
+                return false
+            end
+        end
         for _, state in pairs(index.world_index_states or {}) do
             if state_references_session(state, session_id) then
                 return false

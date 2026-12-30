@@ -128,17 +128,23 @@ function TheNet:GetIsClient() return false end
 function TheNet:IsDedicated() return false end
 function TheNet:GetIsMasterSimulation() return true end
 function TheNet:GetCurrentSnapshot() return current_snapshot end
+function TheNet:IsOnlineMode() return false end
+function TheNet:ListSnapshots()
+    return { { snapshot_id = 11, world_file = "newer" }, { snapshot_id = 10, world_file = "world_mock" } }
+end
+TheNet.ListSnapshotsInClusterSlot = TheNet.ListSnapshots
 function TheNet:DeleteSession(session_id) deleted[#deleted + 1] = session_id end
 TheShard = {}
-function TheShard:IsMaster() return true end
+function TheShard:IsMaster() return next(ShardList or {}) ~= nil end
 function TheShard:IsSecondary() return false end
 function TheShard:GetShardId() return "1" end
 function TheShard:GetSecondaryShardPlayerCounts() return 0, 0 end
 function GetTime() return 100 end
+GetStaticTime = GetTime
 function GetShardModRPC(namespace, name) return name end
 function ZipAndEncodeString(data) return data end
-function SendModRPCToShard(rpc, shardid, payload)
-    sent[#sent + 1] = { rpc = rpc, shardid = shardid, data = payload }
+function SendModRPCToShard(rpc, shardid, payload, include_offline)
+    sent[#sent + 1] = { rpc = rpc, shardid = shardid, data = payload, include_offline = include_offline }
 end
 RestoreSnapshotUserSession = noop
 ResumeExistingUserSession = noop
@@ -157,6 +163,7 @@ require("modules/orchestrator")(Class)
 
 local function reset(session_id)
     disk, deleted, sent, tasks, failures = {}, {}, {}, {}, {}
+    ShardList, AllPlayers, ThePlayer = {}, {}, nil
     delayed_reads = nil
     current_snapshot, saves = 10, 0
     Settings = { reset_action = RESET_ACTION.LOAD_SLOT }
@@ -327,7 +334,15 @@ test("failed source parking restores both sidecars and the raw override", functi
     assert(disk[key(1, "Master", WORLDGENOVERRIDE_FILE)] == raw_override)
 end)
 
+local function seed_home()
+    disk[key(1, "Master", "home")] = DataDumper({
+        map = { prefab = "forest" }, meta = { session_identifier = "HOME" },
+    })
+    function TheNet:GetWorldSessionFileInClusterSlot() return "home" end
+end
+
 test("secondary preparation waits for source world save", function()
+    seed_home()
     store(active(), true)
     local finish_save
     function index:SaveCurrent(cb) saves = saves + 1; finish_save = cb end
@@ -339,6 +354,7 @@ test("secondary preparation waits for source world save", function()
 end)
 
 test("failed secondary save leaves its sidecar unchanged", function()
+    seed_home()
     store(active(), true)
     function index:SaveCurrent(cb) cb(false) end
     local result
@@ -785,11 +801,264 @@ test("player injection facade preserves session id and optional argument positio
     end
 end)
 
+test("ordinary saves skip checkpoint serialization", function()
+    local data = { map = DataDumper({ prefab = "forest" }) }
+    assert(snapshot.Attach(index, data, "B") == data)
+end)
+
+test("joining a server never scans or recovers local slots", function()
+    dofile(vanilla_scripts.."/shardsaveindex.lua")
+    dofile("postinit/shardsaveindex.lua")
+    IsInFrontEnd = function() return false end
+    local other = key(2, "Master", "shardindex_forest")
+    disk[other] = DataDumper(active("forest"))
+    delayed_reads = {}
+    local loaded
+    ShardSaveIndex():Load(function() loaded = true end)
+    assert(loaded and #delayed_reads == 0 and next(disk) == other and next(disk, other) == nil)
+end)
+
+test("a second world switch is rejected before forcing players or saving", function()
+    ShardList = { ["2"] = true }
+    local opts = { target = { type = "existing", session_id = "C" },
+        force_players_to_master_modname = RPC_NAMESPACE }
+    local result
+    assert(index.worldindex:StartWorldIndex(opts, function(ok) result = ok end))
+    assert(not index.worldindex:StartWorldIndex(opts))
+    assert(#sent == 1 and sent[1].rpc == "ForcePlayersToMaster" and #tasks == 1)
+    assert(shards.HandleMigratingPlayers(index, "2", { request_id = sent[1].data, users = {} }))
+    ShardList = {}
+    tasks[1].fn()
+    assert(result == false and saves == 1 and not index.world_index_transition_running)
+end)
+
+test("an incompatible preset leaves the original world reference intact", function()
+    local original_levels = package.loaded["map/levels"]
+    package.loaded["map/levels"] = {
+        GetDataForWorldGenID = function() return {} end,
+        GetDataForSettingsID = function() return {} end,
+    }
+    local previous = { file_id = "shipwrecked", current_session_id = "C", current_preset = "RELAXED" }
+    store(previous)
+    local original_read = require("modules/world").ReadWorldSessionWorldType
+    require("modules/world").ReadWorldSessionWorldType = function(_, sid, cb)
+        cb(sid == "C" and "shipwrecked" or "forest", true)
+    end
+    local result
+    target_commit.CommitTarget(index, { file_id = "shipwrecked", home = { session_id = "B" } },
+        { type = "generated", world_type = "shipwrecked", worldgen_preset = "CLASSIC" }, nil,
+        function(ok) result = ok end)
+    require("modules/world").ReadWorldSessionWorldType = original_read
+    package.loaded["map/levels"] = original_levels
+    assert(result == false and read("shipwrecked").current_session_id == "C")
+    assert(read("shipwrecked").current_preset == "RELAXED" and index:GetSession() == "B")
+end)
+
+test("registered worlds preserve inventory across a switch, reload and return", function()
+    index.worldindex = ShardWorldIndex(index)
+    index.server = { name = "server_1" }
+    function TheWorld:HasTag(tag) return tag == "forest" end
+    local get_file = TheNet.GetWorldSessionFileInClusterSlot
+    function TheNet:GetWorldSessionFileInClusterSlot(slot, shard, session_id)
+        assert(slot == 1 and shard == "Master")
+        return "session/"..session_id.."/0000000001"
+    end
+    for _, session_id in ipairs({ "B", "C" }) do
+        local file = TheNet:GetWorldSessionFileInClusterSlot(1, "Master", session_id)
+        disk[key(1, "Master", file)] = DataDumper({
+            meta = { session_identifier = session_id },
+            map = { prefab = "forest", topology = {}, persistdata = {} },
+            ents = { multiplayer_portal = { { x = 12, z = 7 } } },
+        })
+    end
+    assert(RegisterWorld({
+        id = "alternate",
+        target = { type = "existing", session_id = "C", world_type = "forest" },
+    }))
+
+    local restart = shards.RestartCurrentSlotAfterShardRPC
+    shards.RestartCurrentSlotAfterShardRPC = noop
+    local player = { userid = "local", prefab = "wilson" }
+    function player:GetSaveRecord() return { prefab = "wilson", data = { inventory = { gold = 17 } } } end
+    AllPlayers = { player }
+    ThePlayer = { Transform = { GetWorldPosition = function() return 1, 0, 5 end } }
+    SerializeUserSession = noop
+    ShardList = {}
+    dofile("main/commands.lua")
+    assert(not c_switchworld("missing_test_world") and saves == 0)
+    assert(c_switchworld("alternate"))
+    tasks[1].fn()
+    assert(index:GetSession() == "C" and index.server.name == "server_1")
+    local pending = index.worldindex:GetState().pending_player_sessions
+    local parsed, record = RunInSandboxSafe(pending[1].data)
+    assert(parsed and record.data.inventory.gold == 17 and record.x == 12)
+    Settings.world_index_transition = "console_switch"
+    local reloaded = ShardIndex()
+    ShardGameIndex = reloaded
+    reloaded:LoadShardInSlot(1, "Master", function(ok) assert(ok ~= false) end)
+    local loaded
+    reloaded:GetSaveData(function(data) loaded = data end)
+    assert(#loaded.snapshot.players == 1 and loaded.snapshot.players[1] == "local")
+    ShardGameIndex = index
+    assert(c_returnworld())
+    tasks[2].fn()
+    assert(index:GetSession() == "B" and not index.worldindex:IsActive() and #deleted == 0)
+    shards.RestartCurrentSlotAfterShardRPC = restart
+    TheNet.GetWorldSessionFileInClusterSlot = get_file
+    AllPlayers, ThePlayer = {}, nil
+end)
+
+test("snapshot tabs check both shards before opening vanilla confirmation", function()
+    disk[key(1, "Master", "shardindex")] = DataDumper({ session_id = "B", world = { options = {} } })
+    disk[key(1, "Caves", "shardindex")] = DataDumper({ session_id = "D", world = { options = {} } })
+    local accepted, denied = 0, 0
+    local function click() accepted = accepted + 1 end
+    local modern, legacy = { OnClickSnapshot = click }, { OnClickSnapshot = click }
+    package.loaded["widgets/redux/snapshottab"] = modern
+    package.loaded["widgets/snapshottab"] = legacy
+    package.loaded["screens/redux/popupdialog"] = function() return {} end
+    KnownModIndex = { IsModEnabledAny = function() return true end }
+    LOC = { GetLocaleCode = function() return "en" end }
+    STRINGS = { UI = { SERVERCREATIONSCREEN = {}, POPUPDIALOG = {} } }
+    TheFrontEnd = { PushScreen = function() denied = denied + 1 end }
+    modname = "ShardWorldIndex"
+    dofile("main/frontend.lua")
+    dofile("main/frontend.lua")
+    local panel = {
+        session_id = "B", save_slot = 1, multi_level = true,
+        inst = { IsValid = function() return true end },
+        snapshots = { { snapshot_id = 7 }, { snapshot_id = 10 } },
+    }
+    local state = active("caves")
+    state.current_session_id = "D"
+    state.rollback_session_id = "D"
+    state.rollback_transaction_id = "visit"
+    state.rollback_min_snapshot = 10
+    state.rollback_checkpoint_saved = true
+    disk[key(1, "Caves", "shardindex_caves")] = DataDumper(state)
+    for _, tab in ipairs({ modern, legacy }) do
+        setmetatable(panel, { __index = tab })
+        panel:OnClickSnapshot(1)
+        panel:OnClickSnapshot(2)
+    end
+    assert(accepted == 2 and denied == 2)
+    disk[key(1, "Master", "shardindex_manifest")] = DataDumper({
+        shard_ids = { ["2"] = "Caves", ["7"] = "East" },
+    })
+    panel:OnClickSnapshot(2)
+    assert(accepted == 2 and denied == 3, "missing third shard was ignored")
+    disk[key(1, "East", "shardindex")] = DataDumper({ session_id = "E", world = { options = {} } })
+    panel:OnClickSnapshot(2)
+    assert(accepted == 3 and denied == 3)
+    local list = TheNet.ListSnapshotsInClusterSlot
+    function TheNet:ListSnapshotsInClusterSlot(slot, shard)
+        if shard == "East" then return {} end
+        return self:ListSnapshots()
+    end
+    panel:OnClickSnapshot(2)
+    assert(accepted == 3 and denied == 4, "missing third snapshot was ignored")
+    TheNet.ListSnapshotsInClusterSlot = list
+    disk[key(1, "Master", "shardindex_manifest")] = "invalid lua!"
+    panel:OnClickSnapshot(2)
+    assert(accepted == 3 and denied == 5)
+end)
+
+local env = {
+    test = test, active = active, store = store, read = read, copy = copy, key = key,
+    manifest = manifest, snapshot = snapshot, state_store = state_store, shards = shards,
+    get_index = function() return index end,
+    set_snapshot = function(n) current_snapshot = n end,
+    ctx = function()
+        return {
+            index = index, disk = disk, deleted = deleted, tasks = tasks, sent = sent,
+            failures = failures, saves = saves,
+        }
+    end,
+}
+
+assert(loadfile("tests/checkpoints.lua"))(env)
+assert(loadfile("tests/shard_protocol.lua"))(env)
+assert(loadfile("tests/player_transitions.lua"))(env)
+assert(loadfile("tests/transition_safety.lua"))(env)
+
+local function setup_seaworthy()
+    local levels = package.loaded["map/levels"]
+    package.loaded["map/levels"] = {
+        GetDataForWorldGenID = function() return {} end,
+        GetDataForSettingsID = function() return {} end,
+    }
+    local postinit, patch
+    AddSimPostInit = function(fn) postinit = fn end
+    AddPrefabPostInit = function(_, fn) patch = fn end
+    CONSTANT_DIMENSIONS = { FOREST = 1, SHIPWRECKED = 2 }
+    local connected = {}
+    function Shard_GetConnectedDimensions() return connected end
+    function GetValidWorthyPortalDestinations() return connected[2] and { 2 } or {} end
+    function TheWorld:HasTag(tag) return tag == "forest" end
+    function TheNet:GetClientTableForUser(userid) return { admin = userid == "admin" } end
+    function table.contains(list, id)
+        for _, value in ipairs(list) do
+            if value == id then return true end
+        end
+        return false
+    end
+    index.worldindex = ShardWorldIndex(index)
+    assert(RegisterWorld({ id = "shipwrecked", aliases = { "old_sw" },
+        file_id = "custom_islands", worldgen_preset = "RELAXED" }))
+    dofile("postinit/islandadventures.lua")
+    local portal = { selectors = {}, range = 3 }
+    local entity = { prefab = "seaworthy", components = { worthyportal = portal } }
+    function portal:StartSelecting(user)
+        self.selectors[user] = true
+        user.choices = GetValidWorthyPortalDestinations(entity)
+        return true
+    end
+    function portal:StopSelecting(user) self.selectors[user] = nil end
+    function portal:StartVoyage() return "native" end
+    function portal:IsOccupied() return false end
+    patch(entity)
+    postinit()
+    package.loaded["map/levels"] = levels
+    return portal, connected
+end
+
+test("Island Adventures preserves registered presets and rejects stale portal choices", function()
+    local portal, connected = setup_seaworthy()
+    assert(GetRegisteredWorld("old_sw").file_id == "custom_islands")
+    local guest = { userid = "guest" }
+    local admin = { userid = "admin", IsNear = function() return true end }
+    portal:StartSelecting(guest)
+    assert(#guest.choices == 0 and not portal:StartVoyage(guest, 2))
+    connected[2] = "3"
+    portal:StartSelecting(guest)
+    assert(portal:StartVoyage(guest, 2) == "native")
+    portal:StartSelecting(admin)
+    connected[2] = nil
+    assert(not portal:StartVoyage(admin, 2) and saves == 0)
+    portal:StartSelecting(admin)
+    assert(admin.choices[1] == 2)
+end)
+
+assert(loadfile("tests/offline_voyage.lua"))(env, setup_seaworthy)
+
 local adventure_mod = os.getenv("DST_ADVENTURE_MOD") or "../Adventure-Mode"
+test("generic return cannot replace an externally managed home inventory", function()
+    local run = active("adventure")
+    run.managed_externally = true
+    store(run, true)
+    local result
+    assert(not index.worldindex:ReturnFromWorldIndex("test", function(ok) result = ok end))
+    assert(result == false and index:GetSession() == "B" and saves == 0)
+end)
+
 local adventure_source = io.open(adventure_mod.."/postinit/shardadventureindex.lua", "r")
 if adventure_source ~= nil then
     adventure_source:close()
     test("adventure start survives reload and finishes native world generation", function()
+        local util = setmetatable({}, { __index = _G })
+        setfenv(assert(loadfile(vanilla_scripts.."/util.lua")), util)()
+        GetRandomItem = util.GetRandomItem
+        MergeMapsDeep = util.MergeMapsDeep
         local original_levels = package.loaded["map/levels"]
         local function level(id)
             return {

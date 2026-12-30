@@ -3,6 +3,8 @@ local M = {}
 function M.Install(Class)
     local index_state = require("modules/index_state")
     local manifest = require("modules/manifest")
+    local snapshot = require("modules/snapshot")
+    local undo = require("modules/transition_undo")
     local players = require("modules/players")
     local shards = require("modules/shards")
     local state_store = require("modules/state_store")
@@ -12,10 +14,42 @@ function M.Install(Class)
     local transition = require("modules/transition")
     local world = require("modules/world")
 
-    function Class:BeginWorldIndex(index, opts, cb)
-        index, opts, cb = resolve_index_args(self, index, opts, cb)
+    -- Low-level callers can change a local index without using the shard
+    -- orchestrator. Secondary commits already have a prepared recovery record.
+    local function run_local(index, cb, change)
         cb = cb or noop
-        opts = opts or {}
+        if index.world_index_load_failed or index.world_index_rollback_pending then
+            cb(false)
+            return
+        end
+        if index.world_index_undo or not shards.IsMasterShard() then
+            change(cb)
+            return
+        end
+        undo.Begin(index, nil, function(started)
+            if not started then
+                cb(false)
+                return
+            end
+            change(function(success, ...)
+                local results = { ... }
+                local function finish(saved)
+                    if saved then
+                        cb(true, unpack(results))
+                    else
+                        undo.Rollback(index, function() cb(false, unpack(results)) end)
+                    end
+                end
+                if success then
+                    undo.Commit(index, finish)
+                else
+                    finish(false)
+                end
+            end)
+        end)
+    end
+
+    local function begin_world_index(index, opts, cb)
 
         local active_state = state_store.GetState(index)
         if active_state ~= nil and active_state.active == true then
@@ -95,6 +129,13 @@ function M.Install(Class)
         end)
     end
 
+    function Class:BeginWorldIndex(index, opts, cb)
+        index, opts, cb = resolve_index_args(self, index, opts, cb)
+        run_local(index, cb, function(done)
+            begin_world_index(index, opts or {}, done)
+        end)
+    end
+
     function Class:BeginSecondaryWorldIndex(index, opts, cb)
         index, opts, cb = resolve_index_args(self, index, opts, cb)
         opts = opts or {}
@@ -118,11 +159,7 @@ function M.Install(Class)
         self:QueueNextWorld(index, opts, cb)
     end
 
-    function Class:QueueNextWorld(index, opts, cb)
-        index, opts, cb = resolve_index_args(self, index, opts, cb)
-        cb = cb or noop
-        opts = opts or {}
-
+    local function queue_next_world(index, opts, cb)
         local state = state_store.GetState(index)
         if state == nil or not state.active or state_store.GetHomeState(state) == nil then
             print("[Shard World Index] No active world index to advance.")
@@ -152,16 +189,24 @@ function M.Install(Class)
             opts.file_id or transition.GetTargetFileID(target, state.file_id, shardid),
             shardid
         )
+        if queued_file_id == current_file_id and target.type == "generated" and
+            opts.reuse_existing ~= false and target.reuse_existing ~= false and
+            state.current_session_id and state.current_preset then
+            local requested = transition.GetPresetID(transition.GetGeneratedLevel(target, shardid))
+            if requested and requested ~= state.current_preset then
+                print("[Shard World Index] Cannot reuse the current index with a different preset.")
+                cb(false)
+                return
+            end
+        end
         local previous_state = nil
-        local original_target_state = nil
-        local target_state_read = false
-        local original_index = index_state.Capture(index)
-        local original_worldgenoverride = state.current_worldgenoverride
         if queued_file_id ~= current_file_id then
             previous_state = deepcopy_safe(state)
             state = deepcopy_safe(state)
         end
         state.file_id = queued_file_id
+        state.secondary_transition = opts.secondary_transition or state.secondary_transition
+        snapshot.BeginVisit(state)
 
         local pending = deepcopy_safe(opts.pending_generation) or {}
         local player_sessions = pending.player_sessions or opts.player_sessions
@@ -220,38 +265,6 @@ function M.Install(Class)
                 return
             end
 
-            if not success and previous_state ~= nil then
-                if not target_state_read then
-                    state_store.SetState(index, previous_state, current_file_id)
-                    cb(false, pending_chapter)
-                    return
-                end
-                index_state.Apply(index, original_index)
-                storage.RestoreWorldGenOverride(index, original_worldgenoverride, function(restored)
-                    if not restored then
-                        cb(false, pending_chapter)
-                        return
-                    end
-                    index_state.Persist(index, original_target_state, {
-                        file_id = queued_file_id,
-                        set_state = false,
-                    }, function(saved)
-                        if not saved then
-                            cb(false, pending_chapter)
-                            return
-                        end
-                        state_store.WriteSidecar(index, previous_state, function(source_saved)
-                            if source_saved then
-                                state_store.SetState(index, original_target_state, queued_file_id)
-                                state_store.SetState(index, previous_state, current_file_id)
-                            end
-                            cb(false, pending_chapter)
-                        end, current_file_id)
-                    end)
-                end)
-                return
-            end
-
             cb(success, pending_chapter)
         end
 
@@ -263,15 +276,11 @@ function M.Install(Class)
         end
 
         if previous_state ~= nil then
-            storage.ReadWorldGenOverrideRaw(index, function(raw)
-                original_worldgenoverride = raw
             state_store.ReadSidecar(index, function(existing_state, read_success)
                 if read_success == false then
                     finish_commit(false)
                     return
                 end
-                original_target_state = deepcopy_safe(existing_state)
-                target_state_read = true
                 state.current_session_id = nil
                 state.current_worldgenoverride = nil
                 state.current_world = nil
@@ -302,7 +311,6 @@ function M.Install(Class)
                     end
                 end)
             end, queued_file_id)
-            end)
             return
         end
 
@@ -315,34 +323,14 @@ function M.Install(Class)
         end)
     end
 
-    function Class:ReturnToStoredWorld(index, reason, cb, player_sessions, opts)
-        index, reason, cb, player_sessions, opts = resolve_index_args(self, index, reason, cb, player_sessions, opts)
-        cb = cb or noop
-        opts = opts or {}
+    function Class:QueueNextWorld(index, opts, cb)
+        index, opts, cb = resolve_index_args(self, index, opts, cb)
+        run_local(index, cb, function(done)
+            queue_next_world(index, opts or {}, done)
+        end)
+    end
 
-        local state = state_store.GetState(index)
-        local home = state_store.GetHomeState(state)
-        if state == nil or not state.active or home == nil then
-            print("[Shard World Index] No active world index to return from.")
-            cb(false)
-            return
-        end
-
-        if opts.home_session_verified ~= true then
-            players.WorldSessionExists(index, home.session_id, function(exists)
-                if not exists then
-                    print("[Shard World Index] Stored home session is missing: "..tostring(home.session_id)..".")
-                    cb(false)
-                    return
-                end
-                opts.home_session_verified = true
-                self:ReturnToStoredWorld(index, reason, cb, player_sessions, opts)
-            end)
-            return
-        end
-
-        local current_index = index_state.Capture(index)
-        local current_worldgenoverride = state.current_worldgenoverride
+    local function return_to_stored_world(index, state, home, reason, cb, player_sessions, opts)
         local cleanup_session_id = target_commit.ShouldCleanupSession(state) and state.current_session_id or nil
         local sessions = player_sessions or state.return_player_sessions
 
@@ -368,19 +356,10 @@ function M.Install(Class)
             id = opts.transaction_id,
         })
 
-        local function restore_current_index(done)
-            index_state.Apply(index, current_index)
-            storage.RestoreWorldGenOverride(index, current_worldgenoverride, function()
-                save_index(index, function()
-                    state_store.SetState(index, state)
-                    done(false)
-                end)
-            end)
-        end
-
         local function commit_return()
             local finished_state = deepcopy_safe(state)
             finished_state.active = false
+            snapshot.BeginVisit(finished_state)
             finished_state.finished_at = os.time()
             finished_state.return_reason = reason or "return"
             finished_state.return_player_sessions = nil
@@ -398,17 +377,17 @@ function M.Install(Class)
             world.SwitchIndexToExistingWorld(index, home)
             storage.RestoreWorldGenOverride(index, home.worldgenoverride, function(worldgenoverride_saved)
                 if not worldgenoverride_saved then
-                    restore_current_index(cb)
+                    cb(false)
                     return
                 end
                 save_index(index, function(index_saved)
                     if not index_saved then
-                        restore_current_index(cb)
+                        cb(false)
                         return
                     end
                     state_store.WriteSidecar(index, finished_state, function(sidecar_saved)
                         if not sidecar_saved then
-                            restore_current_index(cb)
+                            cb(false)
                             return
                         end
                         state_store.SetState(index, finished_state)
@@ -449,6 +428,36 @@ function M.Install(Class)
 
             commit_return()
         end)
+    end
+
+    function Class:ReturnToStoredWorld(index, reason, cb, player_sessions, opts)
+        index, reason, cb, player_sessions, opts = resolve_index_args(self, index, reason, cb, player_sessions, opts)
+        cb = cb or noop
+        opts = opts or {}
+
+        local state = state_store.GetState(index)
+        local home = state_store.GetHomeState(state)
+        if state == nil or not state.active or home == nil then
+            print("[Shard World Index] No active world index to return from.")
+            cb(false)
+            return
+        end
+
+        local function verified(exists)
+            if not exists then
+                print("[Shard World Index] Stored home session is missing: "..tostring(home.session_id)..".")
+                cb(false)
+                return
+            end
+            run_local(index, cb, function(done)
+                return_to_stored_world(index, state, home, reason, done, player_sessions, opts)
+            end)
+        end
+        if opts.home_session_verified then
+            verified(true)
+        else
+            world.CheckSession(index, home.session_id, home.world_type, verified)
+        end
     end
 
     local function finalize_world_index_state(index, state, fields, cleanup_session_id, cb, file_id)

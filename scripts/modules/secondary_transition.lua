@@ -15,12 +15,11 @@ function M.Install(Class)
     local shards = require("modules/shards")
     local state_store = require("modules/state_store")
     local storage = require("modules/storage")
+    local target_commit = require("modules/target_commit")
     local transaction_api = require("modules/transaction")
     local transition = require("modules/transition")
     local world = require("modules/world")
     local world_switch = require("modules/world_switch")
-    local restore
-    local finalize
 
     local function get_target(index, operation, opts, active_state)
         local target = nil
@@ -35,11 +34,8 @@ function M.Install(Class)
                 transition.GetTargetFromOpts(opts, active_state),
                 shardid
             )
-            file_id = transition.GetTargetFileID(
-                target,
-                active_state ~= nil and active_state.file_id or opts.file_id,
-                shardid
-            )
+            file_id = opts.file_id and state_store.GetFileIDForShard(opts.file_id, shardid) or
+                transition.GetTargetFileID(target, active_state and active_state.file_id, shardid)
         elseif operation == "ReturnSecondaryWorldIndex" then
             file_id = active_state ~= nil and active_state.file_id or opts.file_id
         end
@@ -48,6 +44,9 @@ function M.Install(Class)
     end
 
     local function validate(index, operation, opts, active_state, target)
+        if #AllPlayers > 0 then
+            return false, "players are still on the secondary shard"
+        end
         local handler = handlers[operation]
         local is_begin = operation == "BeginSecondaryWorldIndex" or handler ~= nil and handler.is_begin == true
         local allows_active = handler ~= nil and handler.allows_active_world_index == true
@@ -75,6 +74,10 @@ function M.Install(Class)
             return false, "missing target world"
         end
         if target ~= nil and target.type == "generated" then
+            if handler == nil and target_commit.RejectUnavailableTarget(index, target,
+                opts.allow_unknown_world_type or (active_state and active_state.allow_unknown_world_type)) then
+                return false, "world type is unavailable"
+            end
             local level = transition.GetGeneratedLevel(target, shards.GetIndexShard(index))
             local valid, reason = world.ValidateWorldIndexGeneratedLevel(level)
             if not valid then
@@ -85,6 +88,42 @@ function M.Install(Class)
             return false, "missing existing target session"
         end
         return true
+    end
+
+    -- Fail before voting to commit if this target cannot be loaded or reused.
+    local function check_target(index, operation, opts, active, target, stored, cb)
+        if operation == "ReturnSecondaryWorldIndex" then
+            local home = state_store.GetHomeState(active)
+            if home == nil then
+                cb(false)
+                return
+            end
+            world.CheckSession(index, home.session_id, home.world_type, cb)
+            return
+        end
+        if target and target.type == "existing" then
+            world.CheckSession(index, target.session_id, target.world_type, cb)
+            return
+        end
+        if handlers[operation] or opts.reuse_existing == false or target.reuse_existing == false then
+            cb(true)
+            return
+        end
+        local level = transition.GetGeneratedLevel(target, shards.GetIndexShard(index))
+        local preset = transition.GetPresetID(level)
+        local expected = target.world_type or world.ResolveLevelWorldType(level)
+        if stored and stored.current_session_id and stored.current_session_id ~= "" then
+            if preset ~= stored.current_preset then
+                cb(false)
+                return
+            end
+            world.CheckSession(index, stored.current_session_id, expected, cb)
+        elseif operation == "BeginSecondaryWorldIndex" and preset == world.GetStoredWorldPreset(index) then
+            -- The first switch can reuse the current cave without a sidecar.
+            world.CheckSession(index, index:GetSession(), expected, cb)
+        else
+            cb(true)
+        end
     end
 
     local function find(index, request_id, file_id, cb)
@@ -124,6 +163,7 @@ function M.Install(Class)
         state_store.WriteSidecar(index, marker, function(saved)
             if saved then
                 state_store.SetState(index, marker, transaction.file_id)
+                shards.CheckPreparedDecision(index)
             end
             cb(saved == true)
         end, transaction.file_id)
@@ -138,10 +178,17 @@ function M.Install(Class)
             return
         end
 
+        for _, state in pairs(index.world_index_states or {}) do
+            if state.secondary_transition and state.secondary_transition.request_id ~= request_id then
+                shards.CheckPreparedDecision(index)
+                cb(false)
+                return
+            end
+        end
         local active_state = state_store.GetState(index)
         local target, file_id = get_target(index, operation, opts, active_state)
         state_store.ReadNamedSidecar(index, file_id, function(target_state, _, valid)
-            if valid == false then
+            if valid == false or (target_state and target_state.file_id ~= file_id) then
                 print("[Shard World Index] Cannot prepare a transition with a corrupt sidecar.")
                 cb(false)
                 return
@@ -153,23 +200,7 @@ function M.Install(Class)
             end
             local existing = target_state ~= nil and target_state.secondary_transition or nil
             if type(existing) == "table" then
-                if existing.request_id == request_id and existing.operation == operation then
-                    cb(true, file_id)
-                    return
-                end
-
-                local function retry(success)
-                    if success then
-                        prepare(index, operation, opts, cb)
-                    else
-                        cb(false)
-                    end
-                end
-                if existing.status == "committed" then
-                    finalize(index, existing.request_id, existing.file_id or file_id, retry)
-                else
-                    restore(index, existing, retry)
-                end
+                cb(existing.request_id == request_id and existing.operation == operation, file_id)
                 return
             end
 
@@ -179,13 +210,15 @@ function M.Install(Class)
                 cb(false)
                 return
             end
-            -- Save the source world before changing any index or override.
-            index:SaveCurrent(function(saved)
-                if saved == false then
+            local function save_prepared(saved)
+                if saved == false or #AllPlayers > 0 then
                     cb(false)
                     return
                 end
                 storage.ReadWorldGenOverrideRaw(index, function(worldgenoverride)
+                    if active_state and active_state.file_id == file_id then
+                        target_state = active_state
+                    end
                     local secondary_transaction =
                     {
                         request_id = request_id,
@@ -202,36 +235,51 @@ function M.Install(Class)
                         prepared_at = os.time(),
                     }
                     write_prepared_marker(index, secondary_transaction, function(saved)
-                        cb(saved, file_id)
+                        cb(saved and #AllPlayers == 0, file_id)
                     end)
                 end)
+            end
+            check_target(index, operation, opts, active_state, target, target_state, function(ready)
+                if not ready or #AllPlayers > 0 then
+                    print("[Shard World Index] Secondary destination or player roster is not ready.")
+                    cb(false)
+                    return
+                end
+                index:SaveCurrent(save_prepared)
             end)
         end)
     end
 
-    restore = function(index, transaction, cb)
+    local function restore(index, transaction, cb, retain_prepare)
         cb = cb or noop
         index_state.Apply(index, transaction.original_index)
         local function restore_sidecars()
-            state_store.WriteSidecar(index, transaction.original_target_state, function(target_restored)
-                if not target_restored then
+            -- Write the target last: it holds the only durable recovery marker.
+            local function restore_target()
+                if retain_prepare then
+                    write_prepared_marker(index, transaction, cb)
+                    return
+                end
+                state_store.WriteSidecar(index, transaction.original_target_state, function(restored)
+                    if restored then
+                        state_store.SetState(index, transaction.original_target_state, transaction.file_id)
+                    end
+                    cb(restored == true)
+                end, transaction.file_id)
+            end
+            local original_file_id = transaction.original_state_file_id
+            if original_file_id == nil or manifest.NormalizeFileID(original_file_id) == transaction.file_id then
+                restore_target()
+                return
+            end
+            state_store.WriteSidecar(index, transaction.original_state, function(restored)
+                if not restored then
                     cb(false)
                     return
                 end
-                state_store.SetState(index, transaction.original_target_state, transaction.file_id)
-
-                local original_file_id = transaction.original_state_file_id
-                if original_file_id == nil or manifest.NormalizeFileID(original_file_id) == transaction.file_id then
-                    cb(true)
-                    return
-                end
-                state_store.WriteSidecar(index, transaction.original_state, function(state_restored)
-                    if state_restored then
-                        state_store.SetState(index, transaction.original_state, original_file_id)
-                    end
-                    cb(state_restored == true)
-                end, original_file_id)
-            end, transaction.file_id)
+                state_store.SetState(index, transaction.original_state, original_file_id)
+                restore_target()
+            end, original_file_id)
         end
 
         storage.RestoreWorldGenOverride(index, transaction.original_worldgenoverride, function(restored)
@@ -273,13 +321,7 @@ function M.Install(Class)
     -- every shard acknowledges, so a failed commit must stay retryable: undo the partial
     -- dispatch, then put the prepared transaction back instead of discarding it.
     local function reset_to_prepared(index, transaction, cb)
-        restore(index, transaction, function(restored)
-            if not restored then
-                cb(false)
-                return
-            end
-            write_prepared_marker(index, transaction, cb)
-        end)
+        restore(index, transaction, cb, true)
     end
 
     local commit
@@ -317,6 +359,10 @@ function M.Install(Class)
                 return
             end
 
+            if #AllPlayers > 0 then
+                cb(false)
+                return
+            end
             transaction.status = "committing"
             marker.secondary_transition = transaction
             transaction_api.SetPhase(marker, "committing")
@@ -364,21 +410,19 @@ function M.Install(Class)
                 cb(false)
             elseif transaction == nil or transaction.status == "finalized" then
                 cb(true)
-            else
+            elseif transaction.status == "prepared" then
                 restore(index, transaction, cb)
+            else
+                cb(false)
             end
         end)
     end
 
-    finalize = function(index, request_id, file_id, cb)
+    local function finalize(index, request_id, file_id, cb)
         cb = cb or noop
         find(index, request_id, file_id, function(state, transaction, valid)
-            if valid == false then
+            if valid == false or transaction == nil then
                 cb(false, false)
-                return
-            end
-            if transaction == nil then
-                cb(true, false)
                 return
             end
             if transaction.status == "finalized" then

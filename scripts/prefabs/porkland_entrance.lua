@@ -131,6 +131,10 @@ local function TravelToWorld(inst, doer, target)
 		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.UNAVAILABLE)
 		return false
 	end
+	if not worldindex:CanPlayerSwitchWorld(doer) then
+		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.ADMIN_ONLY)
+		return false
+	end
 	if state ~= nil and state.active == true and state.managed_externally == true then
 		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.MANAGED_EXTERNALLY)
 		return false
@@ -161,6 +165,11 @@ local function OnActivate(inst, doer)
 	end
 	if worldindex == nil then
 		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.UNAVAILABLE)
+		inst.components.activatable.inactive = true
+		return false
+	end
+	if not worldindex:CanPlayerSwitchWorld(doer) then
+		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.ADMIN_ONLY)
 		inst.components.activatable.inactive = true
 		return false
 	end

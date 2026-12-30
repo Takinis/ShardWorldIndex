@@ -3,6 +3,7 @@ AddLevel(LEVELTYPE.SURVIVAL, {
     name = "HAMLET_SECONDARY",
     desc = "HAMLET_SECONDARY",
     location = "cave",
+    hideinfrontend = true,
     version = 4,
     overrides = {
         task_set = "HAMLET_SECONDARY",

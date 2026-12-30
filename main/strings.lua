@@ -12,6 +12,7 @@ STRINGS.UI.PORKLAND_ENTRANCE =
     PORKLAND = "Hamlet",
     CANCEL = "Cancel",
     UNAVAILABLE = "World switching is unavailable.",
+    ADMIN_ONLY = "Only the host or an administrator can switch worlds for everyone.",
     MASTER_ONLY = "The Skyworthy can only be used in the Master world.",
     MANAGED_EXTERNALLY = "The current world transition is managed by another mod.",
     ALREADY_THERE = "You are already in that world.",

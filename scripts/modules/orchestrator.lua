@@ -4,6 +4,7 @@ return function(Class)
     local state_store = require("modules/state_store")
     local target_commit = require("modules/target_commit")
     local transition = require("modules/transition")
+    local undo = require("modules/transition_undo")
     local world = require("modules/world")
     local world_switch = require("modules/world_switch")
 
@@ -26,14 +27,18 @@ return function(Class)
 
     local function save_before_transition(index, opts, next_step, cb)
         if TheWorld ~= nil and TheWorld.ismastersim then
+            local roster = players.BeginTransition(index)
+            roster.include_offline = opts.include_offline
             if opts.force_players_to_master and opts.force_players_to_master_modname ~= nil then
                 shards.SendForcePlayersToMasterRPC(
                     opts.force_players_to_master_modname,
-                    opts.force_players_to_master_rpcname
+                    opts.force_players_to_master_rpcname,
+                    roster
                 )
             end
             shards.WaitForSecondaryShardPlayersEmpty(function(players_ready)
                 if players_ready then
+                    players.LockTransitionPlayers(index)
                     if opts.save_current == false then
                         players.SavePlayers()
                         next_step()
@@ -53,7 +58,9 @@ return function(Class)
                 else
                     cb(false, "save")
                 end
-            end, opts.secondary_shard_wait_timeout, opts.secondary_shard_wait_poll_interval)
+            end, opts.secondary_shard_wait_timeout, opts.secondary_shard_wait_poll_interval, function()
+                return players.ValidateTransitionPlayers(index)
+            end)
             return
         end
 
@@ -61,26 +68,122 @@ return function(Class)
         next_step()
     end
 
+    local function finish_return(index, cb)
+        local state = state_store.GetState(index)
+        local function attempt()
+            world_switch.FinalizeDeferredReturn(index, state, function(finalized)
+                if finalized then
+                    cb()
+                else
+                    print("[Shard World Index] Retrying the committed return before restarting.")
+                    TheWorld:DoStaticTaskInTime(5, attempt)
+                end
+            end)
+        end
+        attempt()
+    end
+
     function Class:RunSecondaryWorldIndexTransition(index, opts, local_transition, cb)
         index, opts, local_transition, cb = resolve_index_args(self, index, opts, local_transition, cb)
         cb = cb or noop
         opts = opts or {}
-        if index == nil or type(opts.secondary_operation) ~= "string" or
+        if index == nil or index.world_index_load_failed or index.world_index_rollback_pending or
+            index.world_index_player_write or
+            index.world_index_transition_running or index.world_index_undo or shards.IsRestartPending() or
+            shards.IsSecondaryWorldIndexRequestPending() or type(opts.secondary_operation) ~= "string" or
             opts.secondary_operation == "" or type(local_transition) ~= "function" then
             cb(false, "validate")
             return false
         end
 
+        local ready = shards.GetReadyShardIds(index)
+        if not ready then
+            print("[Shard World Index] Waiting for all secondary shards before switching.")
+            cb(false, "validate")
+            return false
+        end
+        local participants = table.concat(ready, ",")
+        local function same_shards()
+            local current = shards.GetReadyShardIds(index)
+            return current ~= nil and table.concat(current, ",") == participants
+        end
+
+        -- Claim the transition before migrating any players or starting an asynchronous save.
+        index.world_index_transition_running = true
         local completed = false
         local function finish(success, phase, request, ...)
             if completed then
                 return
             end
             completed = true
+            players.FinishTransition(index, success)
+            index.world_index_transition_running = nil
             cb(success == true, phase, request, ...)
         end
 
+        local function apply_local(request)
+            local function abort(phase)
+                undo.Rollback(index, function(restored)
+                    finish(false, restored and phase or "recovery", request)
+                end)
+            end
+
+            local local_completed = false
+            local function applied(success, ...)
+                if local_completed then
+                    return
+                end
+                local_completed = true
+                if not success or not same_shards() or not players.ValidateTransitionPlayers(index) then
+                    shards.AbortSecondaryWorldIndex(request)
+                    abort("local")
+                    return
+                end
+
+                local results = { ... }
+                local function complete()
+                    finish(true, "commit", request, unpack(results))
+                end
+                local function committed(ok)
+                    if not ok then
+                        abort("commit")
+                    elseif opts.secondary_operation == "ReturnSecondaryWorldIndex" then
+                        finish_return(index, complete)
+                    else
+                        complete()
+                    end
+                end
+                if request then
+                    shards.CommitSecondaryWorldIndex(request, committed, opts.secondary_shard_wait_timeout)
+                else
+                    undo.Commit(index, committed)
+                end
+            end
+
+            undo.Begin(index, request, function(started)
+                if not started then
+                    shards.AbortSecondaryWorldIndex(request)
+                    finish(false, "prepare", request)
+                elseif not same_shards() or not players.ValidateTransitionPlayers(index) then
+                    applied(false)
+                else
+                    local_transition(applied, request)
+                end
+            end)
+        end
+
         local function after_save()
+            local roster = index.world_index_players
+            if not players.ValidateTransitionPlayers(index) or
+                (roster and not roster.captured and not players.CaptureTransitionPlayers(index)) then
+                finish(false, "save")
+                return
+            end
+            if not same_shards() then
+                print("[Shard World Index] Shards changed during preparation. Cancelling the switch.")
+                finish(false, "prepare")
+                return
+            end
             if type(opts.before_request) == "function" then
                 opts.before_request()
             end
@@ -97,23 +200,7 @@ return function(Class)
                         return
                     end
 
-                    local local_completed = false
-                    local_transition(function(success, ...)
-                        if local_completed then
-                            return
-                        end
-                        local_completed = true
-                        if not success then
-                            shards.AbortSecondaryWorldIndex(request)
-                            finish(false, "local", request, ...)
-                            return
-                        end
-
-                        local local_results = { ... }
-                        shards.CommitSecondaryWorldIndex(request, function(committed)
-                            finish(committed == true, "commit", request, unpack(local_results))
-                        end, opts.secondary_shard_wait_timeout)
-                    end, request)
+                    apply_local(request)
                 end,
                 opts.secondary_prepare_timeout,
                 opts.rpc_namespace
@@ -128,6 +215,9 @@ return function(Class)
         return self:RunSecondaryWorldIndexTransition(index,
         {
             secondary_operation = spec.secondary_operation,
+            include_offline = opts.collect_player_sessions ~= false and opts.player_sessions == nil
+                and not (opts.state and opts.state.managed_externally)
+                and not (spec.state and spec.state.managed_externally),
             secondary_data = function()
                 return build_secondary_opts(opts, spec.state, spec.include_fallback)
             end,
@@ -179,7 +269,7 @@ return function(Class)
             return false
         end
 
-        run_world_transition(self, index, opts,
+        return run_world_transition(self, index, opts,
         {
             secondary_operation = "BeginSecondaryWorldIndex",
             local_method = "BeginWorldIndex",
@@ -188,7 +278,6 @@ return function(Class)
             include_fallback = true,
             force_players = true,
         }, cb)
-        return true
     end
 
     function Class:AdvanceWorldIndex(index, opts, cb)
@@ -221,7 +310,7 @@ return function(Class)
             return false
         end
 
-        run_world_transition(self, index, opts,
+        return run_world_transition(self, index, opts,
         {
             secondary_operation = "AdvanceSecondaryWorldIndex",
             local_method = "QueueNextWorld",
@@ -229,13 +318,14 @@ return function(Class)
             state = state,
             force_players = true,
         }, cb)
-        return true
     end
 
     function Class:ReturnFromWorldIndex(index, reason, cb)
         index, reason, cb = resolve_index_args(self, index, reason, cb)
         cb = cb or noop
-        if index == nil or not self:IsActive(index) then
+        local state = index and state_store.GetState(index)
+        -- Externally managed runs restore their own home inventories.
+        if not state or not state.active or state.managed_externally then
             cb(false)
             return false
         end
@@ -243,6 +333,10 @@ return function(Class)
         return self:RunSecondaryWorldIndexTransition(index,
         {
             secondary_operation = "ReturnSecondaryWorldIndex",
+            include_offline = true,
+            force_players_to_master = true,
+            force_players_to_master_modname = RPC_NAMESPACE,
+            force_players_to_master_rpcname = "ForcePlayersToMaster",
             secondary_data =
             {
                 reason = reason or "return",
@@ -250,24 +344,13 @@ return function(Class)
         }, function(done)
             local player_sessions = players.CollectPlayerSessions()
             self:ReturnToStoredWorld(index, reason or "return", done, player_sessions, { defer_cleanup = true })
-        end, function(success, phase)
+        end, function(success)
             if success then
-                world_switch.FinalizeDeferredReturn(index, state_store.GetState(index), function(finalized)
-                    if not finalized then
-                        print("[Shard World Index] Deferred return cleanup will resume after restart.")
-                    end
-                    shards.RestartCurrentSlotAfterShardRPC(index, {
-                        world_index_transition = reason or "return",
-                    })
-                    cb(true)
-                end)
-            elseif phase == "commit" then
-                world_switch.RollbackDeferredReturn(index, state_store.GetState(index), function()
-                    cb(false)
-                end)
-            else
-                cb(false)
+                shards.RestartCurrentSlotAfterShardRPC(index, {
+                    world_index_transition = reason or "return",
+                })
             end
+            cb(success == true)
         end)
     end
 end

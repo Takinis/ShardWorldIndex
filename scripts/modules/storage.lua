@@ -1,6 +1,5 @@
 local manifest = require("modules/manifest")
 local transaction = require("modules/transaction")
-local worldgenoverride_file = WORLDGENOVERRIDE_FILE
 local sidecar_schema_version = 2
     local write_queues = {}
 
@@ -56,6 +55,7 @@ local sidecar_schema_version = 2
     end
 
     local function read_worldgenoverride_raw(index, cb)
+        local worldgenoverride_file = WORLDGENOVERRIDE_FILE
         cb = cb or noop
         local slot, shard = get_slot_and_shard(index)
         local function onload(load_success, str)
@@ -74,6 +74,7 @@ local sidecar_schema_version = 2
     end
 
     local function write_worldgenoverride(index, str, cb)
+        local worldgenoverride_file = WORLDGENOVERRIDE_FILE
         cb = cb or noop
         enqueue_write(index, worldgenoverride_file, str, function(data, onwrite)
             local slot, shard = get_slot_and_shard(index)
@@ -96,13 +97,18 @@ local sidecar_schema_version = 2
     local function read_named_sidecar(index, file_id, cb)
         cb = cb or noop
         file_id = manifest.NormalizeFileID(file_id)
+        if manifest.IsReserved(file_id) then
+            cb(nil, false, false)
+            return
+        end
         local filename = get_sidecar_filename(index, file_id)
         local slot, shard = get_slot_and_shard(index)
 
         local function onload(load_success, str)
             if load_success and str ~= nil and #str > 0 then
                 local success, data = RunInSandboxSafe(str)
-                if success and is_valid_state(data) then
+                if success and is_valid_state(data) and
+                    (data.file_id == nil or manifest.NormalizeFileID(data.file_id) == file_id) then
                     data.file_id = manifest.NormalizeFileID(data.file_id or file_id)
                     cb(data, true, true)
                     return
@@ -121,9 +127,44 @@ local sidecar_schema_version = 2
         end
     end
 
+    local function prepare_write(index, file_id, cb)
+        local undo = index.world_index_undo
+        if undo == nil or undo.files[file_id] ~= nil then
+            manifest.Register(index, file_id, cb)
+            return
+        end
+
+        -- Persist the original contents once, before the first write to this file.
+        read_named_sidecar(index, file_id, function(previous, _, valid)
+            if not valid then
+                cb(false)
+                return
+            end
+            local captured = false
+            manifest.Mutate(index, function(data)
+                local entry = data.transition_undo
+                if not entry or entry.id ~= undo.id then
+                    return false
+                end
+                entry.files[file_id] = previous or false
+                data.sidecars[file_id] = true
+                captured = true
+            end, function(saved)
+                if saved and captured then
+                    undo.files[file_id] = previous or false
+                end
+                cb(saved and captured)
+            end)
+        end)
+    end
+
     local function write_sidecar(index, data, cb, file_id)
         cb = cb or noop
         file_id = manifest.NormalizeFileID(file_id or (data ~= nil and data.file_id or nil))
+        if manifest.IsReserved(file_id) then
+            cb(false)
+            return
+        end
         if data ~= nil then
             data.file_id = file_id
             data.schema_version = sidecar_schema_version
@@ -134,7 +175,7 @@ local sidecar_schema_version = 2
         local filename = get_sidecar_filename(index, file_id)
         local serialized = data ~= nil and DataDumper(data, nil, false) or nil
         enqueue_write(index, filename, serialized, function(value, onwrite)
-            manifest.Read(index, function(_, valid)
+            prepare_write(index, file_id, function(valid)
                 if valid == false then
                     onwrite(false)
                     return
@@ -164,9 +205,9 @@ local sidecar_schema_version = 2
             end
             if data == nil then
                 manifest.Unregister(index, file_id, cb)
-            else
-                manifest.Register(index, file_id, cb)
+                return
             end
+            cb(true)
         end)
     end
 

@@ -45,6 +45,11 @@ msgctxt "STRINGS.UI.PORKLAND_ENTRANCE.UNAVAILABLE"
 msgid "World switching is unavailable."
 msgstr "当前无法切换世界。"
 
+#. STRINGS.UI.PORKLAND_ENTRANCE.ADMIN_ONLY
+msgctxt "STRINGS.UI.PORKLAND_ENTRANCE.ADMIN_ONLY"
+msgid "Only the host or an administrator can switch worlds for everyone."
+msgstr "只有房主或管理员可以为全服切换世界。"
+
 #. STRINGS.UI.PORKLAND_ENTRANCE.MASTER_ONLY
 msgctxt "STRINGS.UI.PORKLAND_ENTRANCE.MASTER_ONLY"
 msgid "The Skyworthy can only be used in the Master world."

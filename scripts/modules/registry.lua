@@ -1,6 +1,7 @@
 local manifest = require("modules/manifest")
     local worlds = {}
     local aliases = {}
+    local registered_ids = {}
 
     local level_fields =
     {
@@ -95,9 +96,13 @@ local manifest = require("modules/manifest")
             return nil, "world definition must be a table"
         end
 
-        id = normalize_world_id(id or definition.id)
+        local supplied_id = id or definition.id
+        id = normalize_world_id(supplied_id)
         if id == nil then
             return nil, "world id is missing"
+        end
+        if registered_ids[id] and registered_ids[id] ~= string.lower(supplied_id) then
+            return nil, "world ID normalizes to an existing registration: "..id
         end
 
         local level = build_level(definition)
@@ -116,6 +121,18 @@ local manifest = require("modules/manifest")
 
         local file_id = manifest.NormalizeFileID(definition.file_id or target.file_id or id)
         local secondary_file_id = manifest.NormalizeFileID(definition.secondary_file_id or file_id.."_secondary")
+        if manifest.IsReserved(file_id) or manifest.IsReserved(secondary_file_id) then
+            return nil, "reserved world index file name"
+        end
+        for owner, other in pairs(worlds) do
+            if owner ~= id and (other.file_id == file_id or other.secondary_file_id == secondary_file_id or
+                other.file_id == secondary_file_id or other.secondary_file_id == file_id) then
+                return nil, "world index file already registered by "..owner
+            end
+        end
+        if target.file_id and manifest.NormalizeFileID(target.file_id) ~= file_id then
+            return nil, "target file ID differs from its world definition"
+        end
         local world =
         {
             id = id,
@@ -134,7 +151,7 @@ local manifest = require("modules/manifest")
         }
         world.target.type = world.target.type or "generated"
         world.target.id = world.target.id or id
-        world.target.file_id = world.target.file_id or file_id
+        world.target.file_id = file_id
         world.target.world_type = world.target.world_type or definition.world_type
 
         for _, alias in ipairs(world.aliases) do
@@ -145,6 +162,7 @@ local manifest = require("modules/manifest")
         end
 
         remove_aliases(worlds[id])
+        registered_ids[id] = string.lower(supplied_id)
         worlds[id] = world
         for _, alias in ipairs(world.aliases) do
             aliases[alias] = id

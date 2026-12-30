@@ -1,99 +1,56 @@
--- Patch vanilla ShardSaveIndex slot bookkeeping so active world indexes keep
--- their saved slot reserved and recoverable.
+-- Protect retained worlds when a missing shard index makes a slot look empty.
 
 GLOBAL.setfenv(1, GLOBAL)
 
-local function SlotHasActiveWorldIndexSidecar(index, slot)
+if rawget(ShardSaveIndex, "_swi_slot_guard") then
+    return
+end
+ShardSaveIndex._swi_slot_guard = true
+
+local Slot = require("modules/slot")
+
+local function SlotIsReserved(index, slot)
     return index.world_index_slot_states ~= nil and index.world_index_slot_states[slot] ~= nil
 end
 
-local function RecoverWorldIndexSlot(index, slot, state, cb)
-    cb = cb or function() end
-    if slot == nil or state == nil then
-        cb(false)
-        return
-    end
-
-    local function recover(shard_index)
-        if not shard_index:IsValid() then
-            shard_index.preserve_world_index_sidecar = true
-            shard_index:NewShardInSlot(slot, "Master")
-            shard_index.preserve_world_index_sidecar = nil
-        end
-        index.slot_cache[slot] = index.slot_cache[slot] or {}
-        index.slot_cache[slot].Master = shard_index
-
-        if shard_index:GetSession() == nil or shard_index:GetSession() == "" then
-            shard_index.worldindex:SwitchIndexToStoredWorld(state)
-            shard_index:Save(function(success)
-                cb(success == true)
-            end)
-            return
-        end
-        cb(true)
-    end
-
-    local shard_index = index.slot_cache[slot] ~= nil and index.slot_cache[slot].Master or nil
-    if shard_index ~= nil then
-        recover(shard_index)
-        return
-    end
-
-    shard_index = ShardIndex()
-    shard_index:LoadShardInSlot(slot, "Master", function()
-        recover(shard_index)
-    end)
-end
-
 local function RefreshWorldIndexSlots(index, cb)
-    cb = cb or function() end
-    if index == nil or TheSim == nil then
-        cb()
-        return
+    local reserved = {}
+    index.world_index_slot_states = reserved
+    local slots = {}
+    for slot in pairs(index.slots) do
+        local cached = index.slot_cache[slot] and index.slot_cache[slot].Master
+        if not cached or cached:IsEmpty() then
+            reserved[slot] = true
+            table.insert(slots, slot)
+        end
     end
-
-    index.slots = index.slots or {}
-    index.world_index_slot_states = {}
-    local slot = 1
 
     local function read_next()
-        if slot > NUM_DST_SAVE_SLOTS then
+        local slot = table.remove(slots)
+        if slot == nil then
             cb()
             return
         end
-
-        local current_slot = slot
-        slot = slot + 1
-        ShardWorldIndex:ReadActiveSidecar(current_slot, function(state, read_success)
-            if read_success == false then
-                print("[Shard World Index] Slot "..tostring(current_slot).." contains a corrupt WorldIndex sidecar.")
-                index.world_index_slot_states[current_slot] = { corrupt = true }
-                index.slots[current_slot] = index.slots[current_slot] or false
-                read_next()
-                return
+        local function checked(occupied)
+            if not occupied then
+                reserved[slot] = nil
             end
-            if state == nil then
-                read_next()
-                return
+            read_next()
+        end
+        Slot.HasRetainedState(slot, "Master", function(occupied)
+            if not occupied and index.slots[slot] then
+                Slot.HasRetainedState(slot, "Caves", checked)
+            else
+                checked(occupied)
             end
-
-            index.world_index_slot_states[current_slot] = state
-            index.slots[current_slot] = index.slots[current_slot] or false
-            RecoverWorldIndexSlot(index, current_slot, state, function(success)
-                if not success then
-                    print("[Shard World Index] Failed to recover reserved slot "..tostring(current_slot)..".")
-                end
-                read_next()
-            end)
         end)
     end
-
     read_next()
 end
 
 local _IsSlotEmpty = ShardSaveIndex.IsSlotEmpty
 function ShardSaveIndex:IsSlotEmpty(slot)
-    if SlotHasActiveWorldIndexSidecar(self, slot) then
+    if SlotIsReserved(self, slot) then
         return false
     end
     return _IsSlotEmpty(self, slot)
@@ -108,7 +65,7 @@ function ShardSaveIndex:GetNextNewSlot(force_slot_type)
     local i = 1
     while true do
         if (self.failed_slot_conversions or {})[i] == nil and
-            not SlotHasActiveWorldIndexSidecar(self, i) and
+            not SlotIsReserved(self, i) and
             (self.slots[i] == nil or self:IsSlotEmpty(i)) then
             return i
         end
@@ -118,6 +75,9 @@ end
 
 local _Load = ShardSaveIndex.Load
 function ShardSaveIndex:Load(callback)
+    if not IsInFrontEnd() then
+        return _Load(self, callback)
+    end
     _Load(self, function(...)
         local args = { ... }
         RefreshWorldIndexSlots(self, function()
@@ -126,4 +86,21 @@ function ShardSaveIndex:Load(callback)
             end
         end)
     end)
+end
+
+local _DeleteSlot = ShardSaveIndex.DeleteSlot
+function ShardSaveIndex:DeleteSlot(slot, cb, save_options)
+    return _DeleteSlot(self, slot, function(...)
+        if not save_options and self.world_index_slot_states ~= nil then
+            self.world_index_slot_states[slot] = nil
+        end
+        if cb ~= nil then
+            cb(...)
+        end
+    end, save_options)
+end
+
+-- Server mods can first be enabled after the initial frontend slot scan.
+if rawget(_G, "ShardSaveGameIndex") and IsInFrontEnd() then
+    RefreshWorldIndexSlots(ShardSaveGameIndex, function() end)
 end

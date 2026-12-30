@@ -70,6 +70,9 @@ local world = require("modules/world")
         if target == nil or target.type == "existing" then
             return nil
         end
+        if target.resolved_secondary and not is_master_shard_id(shardid) then
+            return target.level
+        end
         return world.GetLevelForShard(target.level or target.current_preset or target, shardid)
     end
 
@@ -85,6 +88,7 @@ local world = require("modules/world")
         end
 
         target.level = level
+        target.resolved_secondary = true
         target.world_type = world.ResolveLevelWorldType(level)
         return target
     end

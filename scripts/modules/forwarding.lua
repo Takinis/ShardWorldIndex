@@ -72,15 +72,19 @@ return function(Class)
                 return false
             end
             opts.world_id = nil
-            return self:SwitchWorld(index, world_id, opts, cb)
+            return self:SwitchWorld(world_id, opts, cb)
         elseif operation == "destination" then
             local target_world_type = world.NormalizeWorldType(opts.target_world_type)
-            if not is_known_destination(target_world_type) then
+            local registered = registry.Get(target_world_type)
+            if not registered and not is_known_destination(target_world_type) then
                 cb(false)
                 return false
             end
 
             opts.target_world_type = nil
+            if opts.target == nil and registered then
+                opts = self:BuildWorldSwitchOptions(target_world_type, opts)
+            end
             opts.target = opts.target or { type = "generated", world_type = target_world_type }
             opts.file_id = opts.file_id or target_world_type
             opts.kind = opts.kind or "world_index"
@@ -91,7 +95,6 @@ return function(Class)
 
             if state ~= nil and state.active == true and opts.return_if_home == true and
                 target_world_type == world.NormalizeWorldType(get_home_world_type(state)) then
-                shards.SendForcePlayersToMasterRPC(RPC_NAMESPACE, "ForcePlayersToMaster")
                 return self:ReturnFromWorldIndex(index, opts.reason or "return", cb)
             end
             opts.return_if_home = nil
@@ -100,7 +103,6 @@ return function(Class)
             end
             return self:StartWorldIndex(index, opts, cb)
         elseif operation == "return" then
-            shards.SendForcePlayersToMasterRPC(RPC_NAMESPACE, "ForcePlayersToMaster")
             return self:ReturnFromWorldIndex(index, opts.reason or "return", cb)
         end
 

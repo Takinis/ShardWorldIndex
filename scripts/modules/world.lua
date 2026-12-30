@@ -13,6 +13,7 @@ end
         shipwrecked = "shipwrecked",
         sw = "shipwrecked",
         volcano = "volcano",
+        volcanoworld = "volcano",
         porkland = "porkland",
         hamlet = "porkland",
     }
@@ -145,8 +146,20 @@ end
     end
 
     local function read_world_session_world_type(index, session_id, cb)
-        players.ReadWorldSessionRaw(index, session_id, function(savedata)
-            cb(savedata ~= nil and get_savedata_world_type(savedata) or nil, savedata ~= nil)
+        players.ReadWorldSessionRaw(index, session_id, function(raw)
+            local savedata = get_savedata_table(raw)
+            if not savedata or type(savedata.meta) ~= "table" or savedata.meta.session_identifier ~= session_id or
+                type(savedata.map) ~= "table" or type(savedata.map.prefab) ~= "string" or savedata.map.prefab == "" then
+                cb(nil, false)
+                return
+            end
+            cb(get_savedata_world_type(savedata), true)
+        end)
+    end
+
+    local function check_session(index, session_id, expected_type, cb)
+        read_world_session_world_type(index, session_id, function(actual, valid)
+            cb(valid and (expected_type == nil or actual == normalize_world_type(expected_type)))
         end)
     end
 
@@ -544,6 +557,7 @@ end
         RegisterWorldType = register_world_type,
         GetSavedataWorldType = get_savedata_world_type,
         ReadWorldSessionWorldType = read_world_session_world_type,
+        CheckSession = check_session,
         BuildGeneratedLevelFromTarget = build_generated_level_from_target,
         GetLevelForShard = get_level_for_shard,
         ResolveLevelWorldType = resolve_level_world_type,

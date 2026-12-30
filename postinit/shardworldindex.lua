@@ -2,6 +2,8 @@ local AddSimPostInit = AddSimPostInit
 GLOBAL.setfenv(1, GLOBAL)
 
 local storage = require("modules/storage")
+local snapshot = require("modules/snapshot")
+local transaction = require("modules/transaction")
 
 ShardWorldIndex = Class(function(self, index)
     self.index = index
@@ -137,6 +139,14 @@ end
 
 function ShardWorldIndex:IsMasterShard()
     return shards.IsMasterShard()
+end
+
+function ShardWorldIndex:CanPlayerSwitchWorld(player)
+    if player == nil or player.userid == nil or not TheWorld.ismastersim then
+        return false
+    end
+    local client = TheNet:GetClientTableForUser(player.userid)
+    return player == ThePlayer or (client ~= nil and client.admin == true)
 end
 
 function ShardWorldIndex:GetRuntimeWorldType()
@@ -275,7 +285,8 @@ function world_index_state_has_origin(state)
 end
 
 function world_index_state_matches_index(index, state)
-    if state.slot ~= nil and state.slot ~= index:GetSlot() then
+    -- A locally hosted dedicated shard sees its own Cluster_N as slot zero.
+    if state.slot ~= nil and state.slot ~= 0 and state.slot ~= index:GetSlot() then
         return false
     end
     return state.shard == nil or state.shard == shards.GetIndexShard(index)
@@ -340,6 +351,7 @@ function finish_interrupted_return_to_stored_world(index, state, cb)
     end
 
     state.active = false
+    snapshot.BeginVisit(state)
     state.finished_at = state.finished_at or os.time()
     state.return_reason = state.return_reason or "interrupted_return"
 
@@ -414,7 +426,10 @@ function restore_parent_world_index(index, state, cb)
 
     parent_state = state_store.EnsureHomeAliases(deepcopy_safe(parent_state))
     parent_state.active = true
-    parent_state.updated_at = os.time()
+    transaction.Begin(parent_state, {
+        operation = "restore_parent", file_id = parent_state.file_id, phase = "finalized",
+    })
+    snapshot.BeginVisit(parent_state)
     parent_state.suspend_reason = nil
     parent_state.suspended_at = nil
 
@@ -522,11 +537,12 @@ end
 
 local _Shard_OnShardConnected = Shard_OnShardConnected
 if type(_Shard_OnShardConnected) == "function" then
-    function Shard_OnShardConnected(world_id, ...)
-        _Shard_OnShardConnected(world_id, ...)
+    function Shard_OnShardConnected(world_id, tags, world_data, shard_name, ...)
+        _Shard_OnShardConnected(world_id, tags, world_data, shard_name, ...)
         if not shards.IsMasterShard() or TheWorld == nil then
             return
         end
+        shards.NoteShardConnected(ShardGameIndex, world_id, shard_name)
         TheWorld:DoStaticTaskInTime(0, function()
             if ShardGameIndex ~= nil and ShardGameIndex.worldindex ~= nil then
                 shards.RetryPendingSecondaryFinalize(ShardGameIndex)

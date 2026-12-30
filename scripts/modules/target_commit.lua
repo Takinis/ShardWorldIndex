@@ -336,9 +336,9 @@ local world = require("modules/world")
         end
 
         if target_verified ~= true then
-            players.WorldSessionExists(index, target.session_id, function(exists)
+            world.CheckSession(index, target.session_id, target.world_type, function(exists)
                 if not exists then
-                    print("[Shard World Index] Existing target session is missing: "..tostring(target.session_id)..".")
+                    print("[Shard World Index] Missing or incompatible target session: "..tostring(target.session_id)..".")
                     cb(false)
                     return
                 end
@@ -522,16 +522,11 @@ local world = require("modules/world")
                                 " uses preset "..tostring(existing_state.current_preset)..", not "..
                                 tostring(target_preset).."; refusing reuse.")
                         end
-                        existing_state.current_session_id = nil
-                        existing_state.active = false
-                        existing_state.world_type = actual_world_type or existing_state.world_type
-                        state_store.WriteSidecar(index, existing_state, function(saved)
-                            if saved then
-                                generate_target()
-                            else
-                                cb(false)
-                            end
-                        end, file_id)
+                        if not exists then
+                            print("[Shard World Index] Cannot read stored session "..tostring(session_id)..".")
+                        end
+                        -- A failed lookup or a different preset must not orphan the stored world.
+                        cb(false)
                     end)
                 end, file_id)
             end
@@ -626,6 +621,10 @@ local world = require("modules/world")
         )
 
         if target.type == "existing" then
+            local stored = state_store.GetState(index, state.file_id)
+            if stored and stored.current_session_id == target.session_id and target.player_positions == nil then
+                target.player_positions = deepcopy_safe(stored.player_positions)
+            end
             commit_world_index_existing_target(index, state, target, cb)
         else
             commit_world_index_generated_target(index, state, target, keep_session, cb)

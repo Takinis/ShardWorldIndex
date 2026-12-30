@@ -31,12 +31,30 @@ return function(Class)
         end
 
         if world_index_state_has_origin(state) and not world_index_state_matches_index(index, state) then
-            print("[Shard World Index] Clearing sidecar from another slot or shard.")
-            state_store.ClearSidecar(index, cb)
+            print("[Shard World Index] Refusing to recover a sidecar from another slot or shard.")
+            cb(false)
             return
         end
 
         local session_id = index:GetSession()
+        -- Older saves may have stopped after writing the return intent but
+        -- before moving the native shard index to the home session.
+        if state.return_pending and state.current_session_id == session_id and
+            session_id and session_id ~= "" and not state.secondary_transition and
+            not state.secondary_finalize_pending then
+            state.return_pending = nil
+            state.return_player_sessions = nil
+            if state.rollback_session_id == session_id and state.rollback_transaction_id then
+                require("modules/transaction").Begin(state, {
+                    id = state.rollback_transaction_id, phase = "finalized", file_id = state.file_id,
+                })
+            end
+            index_state.Persist(index, state, {
+                restore_worldgenoverride = state.current_worldgenoverride ~= nil,
+                worldgenoverride = state.current_worldgenoverride,
+            }, cb)
+            return
+        end
         if is_world_index_transition_restart() then
             state_store.SetState(index, state)
             cb()
@@ -44,6 +62,8 @@ return function(Class)
         end
         local secondary = state.secondary_transition
         if state.secondary_finalize_pending ~= nil or
+            (state.transaction and state.transaction.phase == "finalized" and
+                state_store.IsPendingGeneration(state) and is_generation_source_session(state, session_id)) or
             (secondary ~= nil and secondary.status == "committed") then
             state_store.SetState(index, state)
             cb(true)
@@ -234,6 +254,10 @@ return function(Class)
 
     function Class:LoadSidecar(index, cb, file_id)
         index, cb, file_id = resolve_index_args(self, index, cb, file_id)
+        if TheNet:GetIsClient() or (ShardGameIndex ~= nil and index ~= ShardGameIndex) then
+            (cb or noop)(true)
+            return
+        end
         local function load()
             state_store.ReadSidecar(index, function(state, read_success)
                 if read_success == false then
@@ -245,6 +269,12 @@ return function(Class)
                 end
                 load_world_index_sidecar_state(index, state, function(...)
                     local args = { ... }
+                    if args[1] == false or #index.world_index_manifest.cleanup_queue == 0 then
+                        if cb ~= nil then
+                            cb(unpack(args))
+                        end
+                        return
+                    end
                     session.Drain(index, function(cleaned)
                         if cb ~= nil then
                             if cleaned == false then
@@ -257,9 +287,19 @@ return function(Class)
                 end)
             end, file_id)
         end
-        manifest.Read(index, function(_, valid)
+        manifest.Read(index, function(data, valid)
             if valid == false then
                 (cb or noop)(false)
+                return
+            end
+            if data.transition_undo then
+                require("modules/transition_undo").Restore(index, data.transition_undo, function(restored)
+                    if not restored then
+                        (cb or noop)(false)
+                        return
+                    end
+                    load()
+                end)
                 return
             end
             load()
@@ -347,19 +387,8 @@ return function(Class)
             local world_table = get_savedata_table(savedata)
             state.current_session_id = session_identifier
             state.updated_at = os.time()
-            if type(world_table) == "table" and target_commit.HasPendingPlayerSessions(state) then
-                world_table.snapshot = type(world_table.snapshot) == "table" and world_table.snapshot or {}
-                world_table.snapshot.players = type(world_table.snapshot.players) == "table" and world_table.snapshot.players or {}
-                local seen = {}
-                for _, userid in ipairs(world_table.snapshot.players) do
-                    seen[userid] = true
-                end
-                for _, session in ipairs(state.player_sessions) do
-                    if session.userid ~= nil and session.userid ~= "" and not seen[session.userid] then
-                        table.insert(world_table.snapshot.players, session.userid)
-                        seen[session.userid] = true
-                    end
-                end
+            if type(world_table) == "table" then
+                players.AddSnapshotPlayers(world_table, state.player_sessions)
             end
             target_commit.WriteTopologyState(world_table, state)
             if type(savedata) == "string" and type(world_table) == "table" then
