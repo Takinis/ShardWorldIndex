@@ -1,7 +1,6 @@
 local AddModRPCHandler = AddModRPCHandler
 local AddClientModRPCHandler = AddClientModRPCHandler
 local AddShardModRPCHandler = AddShardModRPCHandler
-local AddSimPostInit = AddSimPostInit
 GLOBAL.setfenv(1, GLOBAL)
 
 local shards = require("modules/shards")
@@ -300,10 +299,6 @@ AddShardModRPCHandler(RPC_NAMESPACE, "SecondaryWorldIndexReply", function(shardi
     end
 end)
 
-AddSimPostInit(function()
-    shards.CheckPreparedDecision(ShardGameIndex)
-end)
-
 AddShardModRPCHandler(RPC_NAMESPACE, "CheckSecondaryWorldIndexDecision", function(shardid, data)
     if not is_master_request_from_secondary(shardid) or TheWorld == nil then
         return
@@ -436,11 +431,12 @@ AddClientModRPCHandler(RPC_NAMESPACE, "WorldSwitchDenied", function(message)
 end)
 
 local PopupDialogScreen = require("screens/redux/popupdialog")
-AddClientModRPCHandler(RPC_NAMESPACE, "PorklandEntranceDialog", function(guid, current_world)
-    if type(guid) ~= "number" or type(current_world) ~= "string" then
+AddClientModRPCHandler(RPC_NAMESPACE, "PorklandEntranceDialog", function(guid, porkland, shipwrecked, forest)
+    if type(guid) ~= "number" then
         return
     end
 
+    local available = { porkland = porkland, shipwrecked = shipwrecked, forest = forest }
     local labels =
     {
         forest = STRINGS.UI.PORKLAND_ENTRANCE.FOREST,
@@ -449,7 +445,7 @@ AddClientModRPCHandler(RPC_NAMESPACE, "PorklandEntranceDialog", function(guid, c
     }
     local buttons = {}
     for _, target in ipairs({ "porkland", "shipwrecked", "forest" }) do
-        if target ~= current_world then
+        if available[target] then
             local destination = target
             table.insert(buttons,
             {
@@ -477,4 +473,15 @@ AddClientModRPCHandler(RPC_NAMESPACE, "PorklandEntranceDialog", function(guid, c
         "big",
         "dark_wide"
     ))
+end)
+
+AddModRPCHandler(RPC_NAMESPACE, "CloseWorthySelection", function(player, id)
+    if not player or player ~= ThePlayer or type(id) ~= "number" then
+        return
+    end
+    local inst = player.ia_currently_interacted_worthy
+    local portal = inst and inst.components.worthyportal
+    if portal and portal.CloseWorldIndexSelection then
+        portal:CloseWorldIndexSelection(player, id)
+    end
 end)

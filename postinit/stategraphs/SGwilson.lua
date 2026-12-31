@@ -1,10 +1,12 @@
 local AddStategraphState = AddStategraphState
 GLOBAL.setfenv(1, GLOBAL)
 
+local travel = require("modules/world_travel")
 local PORTAL_PRE_STATE = "player_porkland_portal_pre"
 local PORTAL_LOOP_STATE = "player_porkland_portal_loop"
 local PORTAL_BUILD = "player_portal_hamlet"
 local PORTAL_PRE_TIME = 3.5
+local PORTAL_RIDE_TIME = 4
 local CLIENT_TIMEOUT = 30
 
 local PORTAL_TAGS =
@@ -35,6 +37,11 @@ local function RestoreInvincibility(inst)
 end
 
 local function RestorePortalPresentation(inst)
+    local trip = inst.sg.statemem.trip
+    local departure = inst.sg.statemem.swi_departure
+    if departure then
+        inst.Physics:Teleport(departure.x, departure.y, departure.z)
+    end
     if inst.sg.statemem.portal_build then
         inst.AnimState:ClearOverrideBuild(PORTAL_BUILD)
     end
@@ -49,6 +56,7 @@ local function RestorePortalPresentation(inst)
         inst:SetCameraDistance()
     end
     RestoreInvincibility(inst)
+    trip.entrance:EndTravel(trip)
 end
 
 local function MakePorklandPortalPreState()
@@ -56,7 +64,8 @@ local function MakePorklandPortalPreState()
         name = PORTAL_PRE_STATE,
         tags = PORTAL_TAGS,
 
-        onenter = function(inst, target)
+        onenter = function(inst, trip)
+            inst.sg.statemem.trip = trip
             StopPlayer(inst)
             inst:ClearBufferedAction()
             inst:PushEvent("ms_closepopups")
@@ -70,10 +79,6 @@ local function MakePorklandPortalPreState()
 
             inst.sg.statemem.heavy = inst.components.inventory:IsHeavyLifting()
             SetInvincible(inst)
-
-            if target ~= nil and target:IsValid() and target:HasTag("porkland_portal") then
-                inst.sg.statemem.target = target
-            end
 
             inst.AnimState:PlayAnimation(inst.sg.statemem.heavy and "heavy_idle" or "idle_loop", true)
             inst.sg:SetTimeout(PORTAL_PRE_TIME)
@@ -96,9 +101,8 @@ local function MakePorklandPortalPreState()
             inst.sg.statemem.continue_to_portal_loop = true
             inst.sg:GoToState(PORTAL_LOOP_STATE, {
                 camera_changed = inst.sg.statemem.camera_changed,
-                heavy = inst.sg.statemem.heavy,
                 was_invincible = inst.sg.statemem.was_invincible,
-                target = inst.sg.statemem.target,
+                trip = inst.sg.statemem.trip,
             })
         end,
 
@@ -119,7 +123,7 @@ local function MakePorklandPortalLoopState()
             StopPlayer(inst)
 
             inst.sg.statemem.camera_changed = data.camera_changed == true
-            inst.sg.statemem.heavy = data.heavy == true
+            inst.sg.statemem.trip = data.trip
             inst.sg.statemem.was_invincible = data.was_invincible
             inst.components.health:SetInvincible(true)
 
@@ -133,12 +137,21 @@ local function MakePorklandPortalLoopState()
             inst.AnimState:PlayAnimation("hamlet_portal_pre")
             inst.AnimState:PushAnimation("hamlet_portal_loop", true)
 
-            local target = data.target
-            if target ~= nil and target:IsValid() and target:HasTag("porkland_portal") then
-                local x, y, z = target.Transform:GetWorldPosition()
-                inst.Physics:Teleport(x, y, z)
-            end
+            local chair = data.trip.entrance
+            inst.sg.statemem.swi_departure = travel.GetDeparture(inst)
+            chair:Hide()
+            chair.Physics:SetActive(false)
+            inst.Transform:SetRotation(chair.Transform:GetRotation())
+            inst.Physics:Teleport(chair.Transform:GetWorldPosition())
         end,
+
+        timeline =
+        {
+            TimeEvent(PORTAL_RIDE_TIME, function(inst)
+                local trip = inst.sg.statemem.trip
+                trip.entrance:BeginWorldSwitch(trip)
+            end),
+        },
 
         onexit = RestorePortalPresentation,
     }

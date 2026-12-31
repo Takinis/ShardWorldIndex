@@ -1,4 +1,3 @@
-local AddSimPostInit = AddSimPostInit
 GLOBAL.setfenv(1, GLOBAL)
 
 local storage = require("modules/storage")
@@ -534,29 +533,3 @@ function ShardWorldIndex:SwitchIndexToStoredWorld(index, state)
     end
     return false
 end
-
-local _Shard_OnShardConnected = Shard_OnShardConnected
-if type(_Shard_OnShardConnected) == "function" then
-    function Shard_OnShardConnected(world_id, tags, world_data, shard_name, ...)
-        _Shard_OnShardConnected(world_id, tags, world_data, shard_name, ...)
-        if not shards.IsMasterShard() or TheWorld == nil then
-            return
-        end
-        shards.NoteShardConnected(ShardGameIndex, world_id, shard_name)
-        TheWorld:DoStaticTaskInTime(0, function()
-            if ShardGameIndex ~= nil and ShardGameIndex.worldindex ~= nil then
-                shards.RetryPendingSecondaryFinalize(ShardGameIndex)
-            end
-        end)
-    end
-end
-
-AddSimPostInit(function()
-    if TheWorld ~= nil and TheWorld.ismastersim and shards.IsMasterShard() then
-        TheWorld:DoStaticTaskInTime(0, function()
-            if ShardGameIndex ~= nil then
-                shards.RetryPendingSecondaryFinalize(ShardGameIndex)
-            end
-        end)
-    end
-end)

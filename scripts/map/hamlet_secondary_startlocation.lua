@@ -1,3 +1,6 @@
+local AddStartLocation = AddStartLocation
+GLOBAL.setfenv(1, GLOBAL)
+
 AddStartLocation("HamletSecondaryStart", {
     name = "HamletSecondaryStart",
     location = "cave",

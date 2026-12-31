@@ -7,7 +7,7 @@ end
 
 description = "World switching API for shard-based DST mods."
 author = "Sydney"
-version = "1.2.0"
+version = "1.2.1"
 api_version = 10
 
 icon_atlas = "modicon.xml"

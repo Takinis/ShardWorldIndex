@@ -1,4 +1,6 @@
-local NODE_TYPE = GLOBAL.NODE_TYPE
+local AddRoom = AddRoom
+local AddTask = AddTask
+GLOBAL.setfenv(1, GLOBAL)
 
 -- Keep a normal site for the start layout while leaving unpainted tiles impassable.
 AddRoom("HamletSecondaryStartRoom", {

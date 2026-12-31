@@ -88,7 +88,8 @@ local function read_manifest(slot, shard, cb)
 end
 
 local function write_manifest(slot, shard, data, cb)
-    write_raw(slot, shard, DataDumper(normalize_manifest(data), nil, false), function(success)
+    -- Transition undo records include the same mod options as sidecars.
+    write_raw(slot, shard, DataDumper(normalize_manifest(data), nil, true), function(success)
         cb(success == true)
     end)
 end

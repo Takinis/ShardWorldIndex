@@ -1,4 +1,5 @@
 require("prefabutil")
+local travel = require("modules/world_travel")
 
 local assets = {
 	Asset("ANIM", "anim/portal_hamlet.zip"),
@@ -39,83 +40,75 @@ local function Deny(doer, message)
 	end
 end
 
-local function RecoverPlayer(player)
-	if player == nil or not player:IsValid() or not player.is_teleporting then
+local function EndTravel(inst, trip)
+	if inst._trip ~= trip then
 		return
 	end
-
-	player.is_teleporting = nil
-	if player.sg ~= nil and player.sg.currentstate ~= nil then
-		local state_name = player.sg.currentstate.name
-		if state_name == "player_porkland_portal_pre" or
-			state_name == "player_porkland_portal_loop" then
-			player.sg:GoToState("idle")
-		end
-	end
-	if player.SetCameraDistance ~= nil then
-		player:SetCameraDistance()
+	inst._trip = nil
+	trip.player.is_teleporting = nil
+	inst:RemoveEventCallback("onremove", trip.onremove, trip.player)
+	inst:RemoveEventCallback("onremove", trip.onremove)
+	if inst:IsValid() then
+		inst:Show()
+		inst.Physics:SetActive(true)
+		inst.components.activatable.inactive = true
+		inst.components.workable:SetWorkable(true)
 	end
 end
 
-local function FinishFailedTransition(inst)
-	if inst ~= nil and inst:IsValid() and not inst._worldindex_transitioning then
+local function CancelTravel(inst, trip)
+	if inst._trip ~= trip then
 		return
 	end
-
-	if inst ~= nil and inst:IsValid() then
-		inst._worldindex_transitioning = nil
-		if inst.components.activatable ~= nil then
-			inst.components.activatable.inactive = true
-		end
-		if inst.components.workable ~= nil then
-			inst.components.workable:SetWorkable(true)
-		end
-	end
-
-	for _, player in ipairs(AllPlayers or {}) do
-		RecoverPlayer(player)
-		Deny(player, STRINGS.UI.PORKLAND_ENTRANCE.TRANSITION_FAILED)
+	local player = trip.player
+	EndTravel(inst, trip)
+	if player:IsValid() and player.sg and player.sg.statemem.trip == trip then
+		player.sg:GoToState("idle")
 	end
 end
 
-local function StartTransitionPresentation(portal)
-	for _, player in ipairs(AllPlayers or {}) do
-		if player.components.health ~= nil and not player.components.health:IsDead() and
-			not player:HasTag("playerghost") then
-			player.is_teleporting = true
-			if player.sg ~= nil then
-				player.sg:GoToState("player_porkland_portal_pre", portal)
+local function CheckAccess(worldindex, doer)
+	local strings = STRINGS.UI.PORKLAND_ENTRANCE
+	if not worldindex then
+		return strings.UNAVAILABLE
+	end
+	if not worldindex:CanPlayerSwitchWorld(doer) then
+		return strings.ADMIN_ONLY
+	end
+	local state = worldindex:GetState()
+	if state and state.active and state.managed_externally then
+		return strings.MANAGED_EXTERNALLY
+	end
+end
+
+local function BeginWorldSwitch(inst, trip)
+	if inst._trip ~= trip or trip.requested then
+		return
+	end
+	local player = trip.player
+	local worldindex = GetWorldIndex()
+	local function oncomplete(success)
+		if not success and inst._trip == trip then
+			CancelTravel(inst, trip)
+			if player:IsValid() then
+				Deny(player, STRINGS.UI.PORKLAND_ENTRANCE.TRANSITION_FAILED)
 			end
 		end
 	end
-end
-
-local function BeginWorldSwitch(inst, target)
-	local worldindex = GetWorldIndex()
-	if worldindex == nil then
-		FinishFailedTransition(inst)
+	if not player:IsValid() or not player:IsNear(inst, 10) or CheckAccess(worldindex, player)
+			or not travel.IsAvailable(trip.destination) or trip.destination == GetCurrentWorldType() then
+		oncomplete(false)
 		return
 	end
-	local opts = {
-		kind = "world_index",
-		reason = "porkland_entrance",
-		file_id = target,
+
+	trip.requested = true
+	local started = worldindex:RequestWorldDestination(trip.destination, {
+		reason = inst.prefab,
 		reuse_existing = true,
 		return_if_home = true,
-		force_players_to_master_modname = RPC_NAMESPACE,
-		force_players_to_master_rpcname = "ForcePlayersToMaster",
-	}
-
-	local function oncomplete(success)
-		if not success then
-			FinishFailedTransition(inst)
-		end
-	end
-
-	local started = worldindex:RequestWorldDestination(target, opts, oncomplete)
-
+	}, oncomplete)
 	if started == false then
-		FinishFailedTransition(inst)
+		oncomplete(false)
 	end
 end
 
@@ -124,72 +117,65 @@ local function TravelToWorld(inst, doer, target)
 			type(target) ~= "string" or not PORKLAND_ENTRANCE_DESTINATIONS[target] then
 		return false
 	end
-
-	local worldindex = GetWorldIndex()
-	local state = worldindex ~= nil and worldindex:GetState() or nil
-	if worldindex == nil then
-		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.UNAVAILABLE)
-		return false
-	end
-	if not worldindex:CanPlayerSwitchWorld(doer) then
-		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.ADMIN_ONLY)
-		return false
-	end
-	if state ~= nil and state.active == true and state.managed_externally == true then
-		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.MANAGED_EXTERNALLY)
+	local reason = CheckAccess(GetWorldIndex(), doer)
+	if reason then
+		Deny(doer, reason)
 		return false
 	end
 	if target == GetCurrentWorldType() then
 		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.ALREADY_THERE)
 		return false
 	end
-	if inst._worldindex_transitioning then
+	if inst._trip or doer.is_teleporting then
 		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.IN_PROGRESS)
 		return false
 	end
+	if not travel.IsAvailable(target) or not doer.sg then
+		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.UNAVAILABLE)
+		return false
+	end
 
-	inst._worldindex_transitioning = true
+	local trip = { entrance = inst, player = doer, destination = target }
+	trip.onremove = function() CancelTravel(inst, trip) end
+	inst._trip = trip
 	inst.components.activatable.inactive = false
 	inst.components.workable:SetWorkable(false)
-	StartTransitionPresentation(inst)
-	inst:DoTaskInTime(5, BeginWorldSwitch, target)
+	inst:ListenForEvent("onremove", trip.onremove, doer)
+	inst:ListenForEvent("onremove", trip.onremove)
+	doer.is_teleporting = true
+	if doer:HasTag("playerghost") then
+		BeginWorldSwitch(inst, trip)
+	else
+		doer.sg:GoToState("player_porkland_portal_pre", trip)
+	end
 	return true
 end
 
 local function OnActivate(inst, doer)
-	local worldindex = GetWorldIndex()
-	local state = worldindex ~= nil and worldindex:GetState() or nil
+	inst.components.activatable.inactive = inst._trip == nil
 	if doer == nil or doer.userid == nil or doer.userid == "" then
-		inst.components.activatable.inactive = true
 		return false
 	end
-	if worldindex == nil then
-		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.UNAVAILABLE)
-		inst.components.activatable.inactive = true
+	local reason = CheckAccess(GetWorldIndex(), doer)
+	if reason then
+		Deny(doer, reason)
 		return false
 	end
-	if not worldindex:CanPlayerSwitchWorld(doer) then
-		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.ADMIN_ONLY)
-		inst.components.activatable.inactive = true
-		return false
-	end
-	if state ~= nil and state.active == true and state.managed_externally == true then
-		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.MANAGED_EXTERNALLY)
-		inst.components.activatable.inactive = true
-		return false
-	end
-	if inst._worldindex_transitioning then
+	if inst._trip or doer.is_teleporting then
 		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.IN_PROGRESS)
 		return false
 	end
 
-	SendModRPCToClient(
-			GetClientModRPC(RPC_NAMESPACE, "PorklandEntranceDialog"),
-		doer.userid,
-		inst.GUID,
-		GetCurrentWorldType()
-	)
-	inst.components.activatable.inactive = true
+	local current = GetCurrentWorldType()
+	local porkland = current ~= "porkland" and travel.IsAvailable("porkland")
+	local shipwrecked = current ~= "shipwrecked" and travel.IsAvailable("shipwrecked")
+	local forest = current ~= "forest"
+	if not (porkland or shipwrecked or forest) then
+		Deny(doer, STRINGS.UI.PORKLAND_ENTRANCE.UNAVAILABLE)
+		return false
+	end
+	SendModRPCToClient(GetClientModRPC(RPC_NAMESPACE, "PorklandEntranceDialog"),
+		doer.userid, inst.GUID, porkland, shipwrecked, forest)
 	return true
 end
 
@@ -257,6 +243,8 @@ local function fn()
 	inst.components.workable:SetOnWorkCallback(OnHit)
 
 	inst.TravelToWorld = TravelToWorld
+	inst.BeginWorldSwitch = BeginWorldSwitch
+	inst.EndTravel = EndTravel
 	inst:ListenForEvent("onbuilt", OnBuilt)
 
 	return inst

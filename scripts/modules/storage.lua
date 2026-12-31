@@ -173,7 +173,8 @@ local sidecar_schema_version = 2
         end
 
         local filename = get_sidecar_filename(index, file_id)
-        local serialized = data ~= nil and DataDumper(data, nil, false) or nil
+        -- Fast mode skips locale-dependent sorting of translated mod option names.
+        local serialized = data ~= nil and DataDumper(data, nil, true) or nil
         enqueue_write(index, filename, serialized, function(value, onwrite)
             prepare_write(index, file_id, function(valid)
                 if valid == false then

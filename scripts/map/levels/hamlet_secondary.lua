@@ -1,3 +1,6 @@
+local AddLevel = AddLevel
+GLOBAL.setfenv(1, GLOBAL)
+
 AddLevel(LEVELTYPE.SURVIVAL, {
     id = "HAMLET_SECONDARY",
     name = "HAMLET_SECONDARY",

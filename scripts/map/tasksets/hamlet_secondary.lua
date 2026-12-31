@@ -1,3 +1,6 @@
+local AddTaskSet = AddTaskSet
+GLOBAL.setfenv(1, GLOBAL)
+
 AddTaskSet("HAMLET_SECONDARY", {
     name = "HAMLET_SECONDARY",
     location = "cave",

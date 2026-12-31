@@ -142,6 +142,18 @@ function ShardIndex:NewShardInSlot(slot, shard)
 end
 
 local _Save = ShardIndex.Save
+-- Keep the native save and its callbacks, but skip locale-sensitive key sorting
+-- for the shard index just as we do for sidecars and the undo manifest.
+local save_env = getfenv(_Save)
+setfenv(_Save, setmetatable({
+    DataDumper = function(data, name, fast, indent)
+        if type(data) == "table" and data.enabled_mods and data.world and data.server then
+            fast = true
+        end
+        return save_env.DataDumper(data, name, fast, indent)
+    end,
+}, { __index = save_env, __newindex = save_env }))
+
 function ShardIndex:Save(callback)
     if self.world_index_load_failed then
         (callback or noop)(false)

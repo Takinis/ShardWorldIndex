@@ -1,17 +1,17 @@
 local modimport = modimport
+GLOBAL.setfenv(1, GLOBAL)
 
-modimport("main/constants")
-modimport("main/toolutil")
-modimport("main/assets")
-modimport("main/strings")
-modimport("postinit/shardworldindex")
-modimport("postinit/shardsaveindex")
-modimport("postinit/shardindex")
-modimport("postinit/playersessions")
-modimport("postinit/autosaver")
-modimport("postinit/clock")
-modimport("main/RPC")
-modimport("main/rollback")
-modimport("main/commands")
-modimport("postinit/stategraphs/SGwilson")
-modimport("postinit/islandadventures")
+local modules = {
+    "constants",
+    "toolutil",
+    "assets",
+    "strings",
+    "RPC",
+    "rollback",
+    "commands",
+    "postinit",
+}
+
+for i = 1, #modules do
+    modimport("main/" .. modules[i])
+end

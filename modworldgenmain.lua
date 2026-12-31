@@ -1,7 +1,8 @@
 local modimport = modimport
+GLOBAL.setfenv(1, GLOBAL)
 
 modimport("scripts/map/levels/hamlet_secondary")
-if not GLOBAL.ModManager.worldgen and GLOBAL.IsInFrontEnd() then
+if not ModManager.worldgen and IsInFrontEnd() then
     return
 end
 
